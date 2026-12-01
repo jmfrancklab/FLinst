@@ -35,7 +35,8 @@ block = "here"
 - Helper functions are acceptable when reuse, complexity, testing, or clarity justifies them.
 - Avoid `try`/`except` blocks unless genuinely necessary.
 - Prefer elegant, optimized, direct implementations where possible.
-- Keep diffs minimal to make PR review and conflict resolution easier.
+- Keep diffs minimal to make PR review and conflict resolution easier;
+  correct functionality takes priority over reducing the diff.
 - Comments are encouraged when they explain implementation logic, signal-processing reasoning, or repo conventions.
 - Update comments when behavior changes.
 - Update docstrings when behavior, API, or physical interpretation changes.
@@ -90,6 +91,9 @@ block = "here"
 - Flake8 uses `--inline-quotes='"'`.
 - Flake8 ignores `E203,E225,E226,E231,E261,E265,E293,E302,E305,E306,E401,E731,E741,Q002,W291,W293,W503`.
 - Prefer keeping changed lines at or below 79 characters.
+- Apply formatting only to lines already being edited for the approved change.
+  Do not reformat untouched lines or whole files. Report pre-existing lint
+  issues separately rather than expanding the diff to fix them.
 - `black` line length is 79.
 - `ruff` line length is 79.
 - `ruff` extends `E501`, so line length is explicitly checked when Ruff is used.

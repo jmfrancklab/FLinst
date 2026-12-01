@@ -234,6 +234,19 @@ verified support. Obtain approval for a dedicated Windows batch first.
 - Remaining patch: **25 files** (18 modified, 7 new), down from 33. No
   project reinstall, hardware operation, or commit was performed.
 
+### Approved docstring batch
+
+- Updated ADC offset documentation in `ppg/generic.py`, `ppg/echo.py`,
+  `ppg/IR.py`, and `config_params.yaml` for PCI numeric correction versus
+  USB hardware calibration retention. No executable behavior changed.
+- Recorded the edited-lines-only formatting rule in AGENTS.md; correct
+  functionality takes priority while minimizing the diff. Untouched lines
+  retain their existing formatting.
+- Validation: Python AST comparison excluding docstrings and YAML comparison
+  excluding the ADC description confirm unchanged behavior/settings.
+  `git diff --check` passes. Flake8 reports the same 13 pre-existing E501
+  findings on untouched lines as HEAD; no new lint findings were introduced.
+
 ### Remaining acceptance work
 
 No physical instrument has been accessed for this implementation. All macOS

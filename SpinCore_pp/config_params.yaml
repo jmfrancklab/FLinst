@@ -233,8 +233,9 @@ adc_offset:
   section: acq_params
   default: null
   description: |-
-    SpinCore-specific ADC offset correction
-    we believe this is a DC offset, but are not positive
+    PCI numeric ADC offset correction. On USB, an absent setting returns None
+    to retain the hardware correction latched by adc_offset(). Do not store
+    USB calibration readback or reuse a numeric PCI correction on USB.
 z0_field_v_voltage_G_V:
   type: float
   section: acq_params
