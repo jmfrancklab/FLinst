@@ -1,3 +1,7 @@
+_installation:
+  backend: usb
+  board_index: 0
+
 amplitude:
   type: float
   section: acq_params

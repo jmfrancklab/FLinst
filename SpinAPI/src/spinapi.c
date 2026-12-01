@@ -1,13 +1,18 @@
+/* FLInst alteration: portable USB-only build; see License.txt. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
  
-#ifndef SPINCORE_LINUX
-	#include <Windows.h>
+#ifdef __WINDOWS__
+#include <Windows.h>
+#else
+#include <unistd.h>
 #endif
 
+#ifndef FLINST_USB_ONLY
 #include "FTD2XX.h"
+#endif
 
 #include "debug.h"
 #include "spinapi.h"
@@ -189,7 +194,7 @@ pb_init (void)
 
   if (board[cur_board].did_init == 1)
     {
-      debug (DEBUG_ERROR, "pb_init: Board already initialized. Only call pb_init() once.", );
+      debug (DEBUG_ERROR, "pb_init: Board already initialized. Only call pb_init() once.");
       return -1;
     }
 
@@ -199,14 +204,14 @@ pb_init (void)
 
       if (dev_id == -1)
         {
-          debug (DEBUG_WARNING, "pb_init error (os_init failed)",);
+          debug (DEBUG_WARNING, "pb_init error (os_init failed)");
           return -1;
         }
 
       // Figure out what the capabilities of this board is
       if (get_caps (&(board[cur_board]), dev_id) < 0)
         {
-          debug (DEBUG_ERROR, "pb_init error (get_caps failed)",);
+          debug (DEBUG_ERROR, "pb_init error (get_caps failed)");
           return -1;
         }
 
@@ -249,7 +254,7 @@ pb_close (void)
 {
   if (board[cur_board].did_init == 0)
     {
-      debug (DEBUG_ERROR, "pb_close: Board is already closed",);
+      debug (DEBUG_ERROR, "pb_close: Board is already closed");
       return -1;
     }
 
@@ -268,7 +273,7 @@ pb_start_programming (int device)
   // pb_stop_programming() properly, so ignore this error and continue anyway
   if (cur_device != -1)
     {
-		debug(DEBUG_WARNING, "pb_start_programming: WARNING: pb_start_programming() called without previous stop", );
+		debug(DEBUG_WARNING, "pb_start_programming: WARNING: pb_start_programming() called without previous stop");
     }
 
   if (board[cur_board].usb_method == 2)
@@ -306,7 +311,7 @@ pb_start_programming (int device)
           return_value = pb_outw (0, 0);
           if (return_value)
             {
-              debug(DEBUG_ERROR, "pb_start_programming: Failed to reset PCIe device.", );
+              debug(DEBUG_ERROR, "pb_start_programming: Failed to reset PCIe device.");
               return return_value;
             }
       
@@ -314,7 +319,7 @@ pb_start_programming (int device)
           return_value = pb_outw (0x4 << 2, 0);
           if (return_value)
             {
-              debug(DEBUG_ERROR, "pb_start_programming: Failed to reset PCIe memory counter.", );
+              debug(DEBUG_ERROR, "pb_start_programming: Failed to reset PCIe memory counter.");
               return return_value;
             } 
         }
@@ -330,7 +335,7 @@ pb_start_programming (int device)
           return_value = pb_outp (port_base + 0, 0);	// Reset PulseBlasterDDS
           if (return_value != 0 && (!(ISA_BOARD)))
             {
-              debug (DEBUG_ERROR, "pb_start_programming: initial reset failed", );
+              debug (DEBUG_ERROR, "pb_start_programming: initial reset failed");
               return return_value;
             }
         }
@@ -367,21 +372,21 @@ pb_start_programming (int device)
 
               if (return_value != 0 && (!(ISA_BOARD)))
                 {
-                  debug (DEBUG_ERROR, "pb_start_programming: BPW=10 write failed",);
+                  debug (DEBUG_ERROR, "pb_start_programming: BPW=10 write failed");
                   return return_value;
                 }
 
               return_value = pb_outp (port_base + 3, device);	// Device = RAM
               if (return_value != 0 && (!(ISA_BOARD)))
                 {
-                  debug (DEBUG_ERROR, "pb_start_programming: Device=RAM write failed", );
+                  debug (DEBUG_ERROR, "pb_start_programming: Device=RAM write failed");
                   return return_value;
                 }
 
               return_value = pb_outp (port_base + 4, 0);	// Reset mem counter
               if (return_value != 0 && (!(ISA_BOARD)))
                 {
-                  debug (DEBUG_ERROR, "pb_start_programming: mem counter write failed (PULSE_PROGRAM)", );
+                  debug (DEBUG_ERROR, "pb_start_programming: mem counter write failed (PULSE_PROGRAM)");
                   return return_value;
                 }
             }
@@ -395,21 +400,21 @@ pb_start_programming (int device)
               return_value = pb_outp (port_base + 2, 4);	// This is a DDS reg, therefore BPW = 4
               if (return_value != 0 && (!(ISA_BOARD)))
                 {
-                  debug(DEBUG_ERROR, "pb_start_programming: BPW=4 write failed", );
+                  debug(DEBUG_ERROR, "pb_start_programming: BPW=4 write failed");
                   return return_value;
                 }
 
               return_value = pb_outp (port_base + 3, device);	// Device = FREQ_REGS, TX_PHASE_REGS, or RX_PHASE_REGS
               if (return_value != 0 && (!(ISA_BOARD)))
                 {
-                  debug(DEBUG_ERROR, "pb_start_programming: Device=XXX_REGS write failed", );
+                  debug(DEBUG_ERROR, "pb_start_programming: Device=XXX_REGS write failed");
                   return return_value;
                 }
 
               return_value = pb_outp (port_base + 4, 0);	// Reset mem counter
               if (return_value != 0 && (!(ISA_BOARD)))
                 {
-                  debug (DEBUG_ERROR, "pb_start_programming: mem counter write failed (REGS)", );
+                  debug (DEBUG_ERROR, "pb_start_programming: mem counter write failed (REGS)");
                   return return_value;
                 }
             }
@@ -506,7 +511,7 @@ pb_start (void)
       return_value = pb_outp (port_base + 1, 0);
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug(DEBUG_ERROR, "+1 write failed", );
+          debug(DEBUG_ERROR, "+1 write failed");
         }
     }
 
@@ -546,28 +551,28 @@ pb_stop (void)
        return_value = pb_outp (port_base + 2, 0xFF);
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug(DEBUG_ERROR, "+2 write failed", );
+          debug(DEBUG_ERROR, "+2 write failed");
           return return_value;
         }
 
       return_value = pb_outp (port_base + 3, 0xFF);
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug(DEBUG_ERROR, "+3 write failed", );
+          debug(DEBUG_ERROR, "+3 write failed");
           return return_value;
         }
 
       return_value = pb_outp (port_base + 4, 0xFF);
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug(DEBUG_ERROR, "+4 write failed", );
+          debug(DEBUG_ERROR, "+4 write failed");
           return return_value;
         }
 
       return_value = pb_outp (port_base + 7, 0);
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug (DEBUG_ERROR, "+7 write failed", );
+          debug (DEBUG_ERROR, "+7 write failed");
           return return_value;
         }
     }
@@ -603,35 +608,35 @@ pb_reset (void)
       return_value = pb_outp (port_base + 0, 0); /* Software Reset */
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug(DEBUG_ERROR, "+0 write failed", );
+          debug(DEBUG_ERROR, "+0 write failed");
           return return_value;
         }
 
       return_value = pb_outp (port_base + 2, 0xFF); /* Latch # Bytes per Instruction Memory Word */
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug (DEBUG_ERROR, "+2 write failed", );
+          debug (DEBUG_ERROR, "+2 write failed");
           return return_value;
         }
 
       return_value = pb_outp (port_base + 3, 0xFF); /* Latch Memory Device Number */
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug (DEBUG_ERROR, "+3 write failed", );
+          debug (DEBUG_ERROR, "+3 write failed");
           return return_value;
         }
 
       return_value = pb_outp (port_base + 4, 0xFF); /* Reset the Address Counter */
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug (DEBUG_ERROR, "+4 write failed", );
+          debug (DEBUG_ERROR, "+4 write failed");
           return return_value;
         }
 
       return_value = pb_outp (port_base + 7, 0); /* Signal Programming Finished */
       if (return_value != 0 && (!(ISA_BOARD)))
         {
-          debug (DEBUG_ERROR, "+7 write failed", );
+          debug (DEBUG_ERROR, "+7 write failed");
           return return_value;
         }
     }
@@ -713,7 +718,7 @@ pb_4C_inst(int flag, double length)
         
         if(delay > 0x3FFFFFFF || delay < 2)
         {
-             debug (DEBUG_ERROR, "pb_4C_inst:Instruction delay will not work with your board", );
+             debug (DEBUG_ERROR, "pb_4C_inst:Instruction delay will not work with your board");
              return -91;
         }
 
@@ -780,7 +785,7 @@ pb_4C_stop(void)
         unsigned int delay = round_uint ((30.0*ns * pb_clock) - 1.0);	//(Assumes clock in GHz and length in ns)
         if(delay > 0x3FFFFFFF || delay < 2)
         {
-             debug (DEBUG_ERROR, "pb_4C_inst: Instruction delay will not work with your board", );
+             debug (DEBUG_ERROR, "pb_4C_inst: Instruction delay will not work with your board");
              return -91;
         }
 
@@ -858,7 +863,7 @@ pb_inst_pbonly64 (__int64 flags, int inst, int inst_data, double length)
   // make sure delay was not made based on a negative number
   if (delay < 2 || length*pb_clock <= 3)
     {
-      debug (DEBUG_ERROR, "pb_inst_pbonly: Instruction delay is too small to work with your board", );
+      debug (DEBUG_ERROR, "pb_inst_pbonly: Instruction delay is too small to work with your board");
       return -91;
     }
 
@@ -896,7 +901,7 @@ pb_inst_pbonly64 (__int64 flags, int inst, int inst_data, double length)
       if (((delay & 0xFF) == 0xFF) && (delay > 0xFF))
 	{
 	  delay--;
-	  debug (DEBUG_ERROR, "pb_inst_pbonly: __ONE CLOCK CYCLE SUBTRACTED__",);
+	  debug (DEBUG_ERROR, "pb_inst_pbonly: __ONE CLOCK CYCLE SUBTRACTED__");
 	}
     }
   //_______________________________________________________________________________________________________________
@@ -923,37 +928,37 @@ pb_inst_dds2 (int freq0, int phase0, int amp0, int dds_en0, int phase_reset0,
 
   if (freq0 >= (int)board[cur_board].dds_nfreq[0] || freq0 < 0)
     {
-      debug (DEBUG_ERROR, "pb_inst_dds2: Frequency register select 0 out of range", );
+      debug (DEBUG_ERROR, "pb_inst_dds2: Frequency register select 0 out of range");
       return -1;
     }
 
   if (freq1 >= (int)board[cur_board].dds_nfreq[1] || freq1 < 0)
     {
-      debug (DEBUG_ERROR, "pb_inst_dds2: Frequency register select 1 out of range", );
+      debug (DEBUG_ERROR, "pb_inst_dds2: Frequency register select 1 out of range");
       return -1;
     }
 
   if (phase0 >= (int)board[cur_board].dds_nphase[0] || phase0 < 0)
     {
-      debug (DEBUG_ERROR, "pb_inst_dds2: TX phase register select 0 out of range", );
+      debug (DEBUG_ERROR, "pb_inst_dds2: TX phase register select 0 out of range");
       return -1;
     }
 
   if (phase1 >= (int)board[cur_board].dds_nphase[1] || phase1 < 0)
     {
-      debug (DEBUG_ERROR, "pb_inst_dds2: TX phase register select 1 out of range", );
+      debug (DEBUG_ERROR, "pb_inst_dds2: TX phase register select 1 out of range");
       return -1;
     }
 
   if (amp0 >= (int)board[cur_board].dds_namp[0] || amp0 < 0)
     {
-      debug (DEBUG_ERROR, "pb_inst_dds2: Amplitude register select 0 out of range", );
+      debug (DEBUG_ERROR, "pb_inst_dds2: Amplitude register select 0 out of range");
       return -1;
     }
 
   if (amp1 >= (int)board[cur_board].dds_namp[1] || amp1 < 0)
     {
-      debug (DEBUG_ERROR, "pb_inst_dds2: Amplitude register select 1 out of range", );
+      debug (DEBUG_ERROR, "pb_inst_dds2: Amplitude register select 1 out of range");
       return -1;
     }
 
@@ -974,7 +979,7 @@ pb_inst_dds2 (int freq0, int phase0, int amp0, int dds_en0, int phase_reset0,
   // make sure delay was not made based on a negative number
   if (delay < 2 || length*pb_clock <= 3)
     {
-      debug (DEBUG_ERROR, "pb_inst_dds2: Instruction delay is too small to work with your board", );
+      debug (DEBUG_ERROR, "pb_inst_dds2: Instruction delay is too small to work with your board");
       return -91;
     }
 
@@ -982,7 +987,7 @@ pb_inst_dds2 (int freq0, int phase0, int amp0, int dds_en0, int phase_reset0,
     {
       if (inst_data == 0)
 		{
-		 debug (DEBUG_ERROR, "pb_inst_dds2: Number of loops must be 1 or more", );
+		 debug (DEBUG_ERROR, "pb_inst_dds2: Number of loops must be 1 or more");
 		  return -1;
 		}
       inst_data -= 1;
@@ -992,7 +997,7 @@ pb_inst_dds2 (int freq0, int phase0, int amp0, int dds_en0, int phase_reset0,
     {
       if (inst_data == 0 || inst_data == 1)
 	{
-	  debug (DEBUG_ERROR, "pb_inst_dds2: Number of repetitions must be 2 or more",);
+	  debug (DEBUG_ERROR, "pb_inst_dds2: Number of repetitions must be 2 or more");
 	  return -1;
 	}
       inst_data -= 2;
@@ -1087,25 +1092,25 @@ pb_inst_direct (const int *pflags, int inst, int inst_data_direct, int length)
           flags = pflags[0];
           if (flags != (flags & 0x0FFFFFFFF))
             {
-              debug (DEBUG_ERROR, "Flag word is limited to 32 bits", );
+              debug (DEBUG_ERROR, "Flag word is limited to 32 bits");
               return -1;
             }
         }
       else {
         flags = pflags[0];
         if (flags != (flags & 0x0FFFFFF)) {
-					debug (DEBUG_ERROR, "pb_inst_direct: Flag word is limited to 24 bits", );
+					debug (DEBUG_ERROR, "pb_inst_direct: Flag word is limited to 24 bits");
           return -1;
         }
       }
 
       if (inst > 8) {
-					debug (DEBUG_ERROR, "pb_inst_direct: Invalid opcode",);
+					debug (DEBUG_ERROR, "pb_inst_direct: Invalid opcode");
           return -1;
       }
       
 			if (inst_data_direct != (inst_data_direct & 0x0FFFFF)) {
-					debug (DEBUG_ERROR, "Invalid opcode",);
+					debug (DEBUG_ERROR, "Invalid opcode");
           return -1;
       }
 
@@ -1224,7 +1229,7 @@ pb_set_freq (double freq)
     {
       if (cur_device_addr >= (int)board[cur_board].dds_nfreq[cur_dds])
         {
-          debug (DEBUG_ERROR, "pb_set_freq: Frequency registers full", );
+          debug (DEBUG_ERROR, "pb_set_freq: Frequency registers full");
           return -1;
         }
 
@@ -1235,7 +1240,7 @@ pb_set_freq (double freq)
       // Check if use has already written to all registers
       if (cur_device_addr >= board[cur_board].num_freq0)
         {
-          debug (DEBUG_ERROR, "pb_set_freq: Frequency registers full",);
+          debug (DEBUG_ERROR, "pb_set_freq: Frequency registers full");
           return -1;
         }
 
@@ -1301,7 +1306,7 @@ pb_set_phase (double phase)
       // Check if user has already written to all registers
       if (cur_device_addr >= (int)board[cur_board].dds_nphase[cur_dds])
         {
-          debug (DEBUG_ERROR, "pb_set_phase: Phase registers full", );
+          debug (DEBUG_ERROR, "pb_set_phase: Phase registers full");
           return -1;
         }
       phase_word >>= 20;
@@ -1340,7 +1345,7 @@ pb_set_phase (double phase)
       // Check if use has already written to all registers
       if (cur_device_addr >= max_phase_regs)
         {
-          debug (DEBUG_ERROR, "pb_set_phase: Phase registers full", );
+          debug (DEBUG_ERROR, "pb_set_phase: Phase registers full");
           return -1;
         }
 
@@ -1567,7 +1572,7 @@ pb_inp (unsigned int address)
     {
       if (board[cur_board].use_amcc == 2)
         {
-          debug (DEBUG_ERROR, "pb_inp: Input from board not supported with this board revision", );
+          debug (DEBUG_ERROR, "pb_inp: Input from board not supported with this board revision");
           return -1;
         }
       return do_amcc_inp (cur_board, address);
@@ -1610,7 +1615,6 @@ pb_sleep_ms (int milliseconds)
 #if defined(WINDOWS) || defined(WIN32)
   Sleep (milliseconds);		// on windows, sleep() function takes values in ms.
 #else
-#include <unistd.h>
   usleep (milliseconds * 1000);	// this linux function takes time in us
 #endif
 }
@@ -1634,7 +1638,8 @@ do_os_init (int board)
     {
       debug (DEBUG_INFO, "do_os_init: initializing usb");
       dev_id = os_usb_init (board - num_pci_boards);
-      usb_reset_gpif (board - num_pci_boards);
+      if (dev_id < 0) return -1;
+      if (usb_reset_gpif (board - num_pci_boards) < 0) return -1;
     }
 
   return dev_id;
@@ -1698,7 +1703,7 @@ pb_inst_hs8(const char* Flags, double length)
      //Check for 8-bits 
      if(strlen(Flags) != 8)
      {
-        debug(DEBUG_ERROR, "pb_inst_hs8: Must define a value (1 or 0) for all 8 bits!",);
+        debug(DEBUG_ERROR, "pb_inst_hs8: Must define a value (1 or 0) for all 8 bits!");
         return -2;
      }
      
@@ -1727,7 +1732,7 @@ pb_inst_hs8(const char* Flags, double length)
      num_cycles = round_int(length*clock_freq); 
      if(num_cycles < 1)
      {
-        debug(DEBUG_ERROR, "pb_inst_hs8: Length must be greater than or equal to one clock period",);
+        debug(DEBUG_ERROR, "pb_inst_hs8: Length must be greater than or equal to one clock period");
         return -4;
      }
      
@@ -1759,7 +1764,7 @@ pb_inst_hs24(const char* Flags, double length)
      {
         if(Flags[i] > 49 || Flags[i] < 48)
         {
-           debug(DEBUG_ERROR, "pb_inst_hs24: Flag bits must be either 0 or 1",);
+           debug(DEBUG_ERROR, "pb_inst_hs24: Flag bits must be either 0 or 1");
            return -3;
         }
      }
@@ -1990,6 +1995,7 @@ int pb_set_pulse_regs (unsigned int channel, double period, double clock_high, d
     return 0;  
 }
 
+#ifndef FLINST_USB_ONLY
 SPINCORE_API int set_pts(double maxFreq, int is160, int is3200, int allowPhase, int noPTS, double frequency, int phase)
 {
 	return set_pts_ex(1, maxFreq, is160, is3200, allowPhase, noPTS, frequency, phase);
@@ -2267,3 +2273,5 @@ SPINCORE_API const char* spinpts_get_version(void)
  *  End ofSpinPTS Functions
  *
  */
+
+#endif /* !FLINST_USB_ONLY */

@@ -1,7 +1,11 @@
+/* FLInst alteration: portable USB-only build; see License.txt. */
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <stdlib.h>
+#ifndef __WINDOWS__
+#include <unistd.h>
+#endif
 
 #include "debug.h"
 #include "driver-usb.h"
@@ -38,6 +42,7 @@ extern int pid_list[128];
 
 int setup_xfer (unsigned int addr, unsigned int packet_len);
 int cur_dev = 0;
+int flinst_usb_failed = 0;
 
 /**
  * \internal
@@ -126,7 +131,7 @@ usb_write_reg (unsigned int addr, unsigned int data)
   ret = setup_xfer (addr, 4);
   if (ret < 0)
     {
-      debug (DEBUG_ERROR, "usb_write_reg: Error setting up transfer",);
+      debug (DEBUG_ERROR, "usb_write_reg: Error setting up transfer");
       return ret;
     }
 
@@ -134,7 +139,7 @@ usb_write_reg (unsigned int addr, unsigned int data)
   ret = os_usb_write (cur_dev, EP2OUT, &data, 4);
   if (ret < 0)
     {
-      debug (DEBUG_ERROR, "usb_write_reg: Error doing write", );
+      debug (DEBUG_ERROR, "usb_write_reg: Error doing write");
       return ret;
     }
 
@@ -288,7 +293,9 @@ usb_read_ram (unsigned int bank, unsigned int start_addr, unsigned int len,
 	  return -1;
 	}
 
-      memcpy (ptr, inbuf, excess_xfer);
+      /* Short acquisitions still contain the initial pipeline line. */
+      int skip = num_xfers == 0 ? line_size : 0;
+      memcpy (ptr, inbuf + skip, excess_xfer - skip);
     }
 
   // read two more times to clear out the buffer

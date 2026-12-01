@@ -46,7 +46,14 @@ block = "here"
 ## Branch and workflow rules
 
 - User-provided branch/workflow instructions take priority over later style preferences.
-- Every implementation step, branch merge, and commit requires separate user approval.
+- Plan work in small batches before editing. For each batch, list the intended
+  behavior changes, files, and validation; wait for explicit user approval.
+- Approval applies only to that batch. Report its results and obtain approval
+  before continuing to the next batch or expanding the file/scope list.
+- Keep compatibility changes separate from formatting and docstring changes.
+  Defer formatting/docstring edits to a separately approved batch and commit.
+- The user will commit the compatibility changes first. Do not commit, merge,
+  or start the formatting batch without separate explicit approval.
 - Do not mutate a control/reference branch just to create a baseline.
 - If a control/reference branch is broken, repair it only in a separately approved commit.
 - Repairs to control/reference branches should include tests, comments, and docstrings when appropriate.
@@ -109,6 +116,19 @@ block = "here"
 
 ## TODO policy
 
-- Changed files must not contain the exact marker `TODO ☐`.
+- Changed files must not contain `TODO` followed by a space and `☐`.
 - Use a different wording or resolve the TODO before pushing.
 
+## SpinCore USB conventions
+
+- Track this work in `docsource/plans/spincore-usb-v1.0.md`; update its progress
+  and validation record as the implementation changes.
+- `_installation` in `SpinCore_pp/config_params.yaml` contains build defaults.
+  Keep these out of `active.ini`; do not introduce a public board-selection API.
+- Preserve PCI numeric ADC offsets separately from USB hardware offset latching.
+  USB experiment configuration uses `adcOffset=None` to retain its correction.
+- Invoke local Meson through `python -m mesonbuild.mesonmain` in the shared
+  environment, so it selects that environment's Python and dependencies.
+- Keep native Python extensions in Meson's platform library directory so wheels
+  receive native platform tags. Build success and simulations are not hardware
+  verification; report Windows and physical-board checks separately.

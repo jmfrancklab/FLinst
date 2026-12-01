@@ -1,3 +1,4 @@
+/* FLInst alteration: portable USB-only build; see License.txt. */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,7 +157,7 @@ do_amcc_outp (int card_num, unsigned int address, char data)
       if (RECV_TIMEOUT == MAX_RECV_TIMEOUT)
 	{
 	  XFER_ERROR = -2;
-	  debug (DEBUG_ERROR, "do_amcc_outp: timeout reached while sending address", );
+	  debug (DEBUG_ERROR, "do_amcc_outp: timeout reached while sending address");
 	}
     }
 
@@ -187,7 +188,7 @@ do_amcc_outp (int card_num, unsigned int address, char data)
       if (RECV_TIMEOUT == MAX_RECV_TIMEOUT)
 	{
 	  XFER_ERROR = -2;
-	  debug (DEBUG_ERROR, "do_amcc_outp: timeout reached while sending data", );
+	  debug (DEBUG_ERROR, "do_amcc_outp: timeout reached while sending data");
 	}
 
     }
@@ -357,7 +358,7 @@ do_amcc_inp (int card_num, unsigned int address)
       if (RECV_TIMEOUT == MAX_RECV_TIMEOUT)
 	{
 	  XFER_ERROR = -2;
-	  debug (DEBUG_ERROR, "timeout reached while sending address", );
+	  debug (DEBUG_ERROR, "timeout reached while sending address");
 	}
 
 
@@ -407,7 +408,7 @@ do_amcc_inp (int card_num, unsigned int address)
       if (RECV_TIMEOUT == MAX_RECV_TIMEOUT)
 	{
 	  XFER_ERROR = -3;
-	  debug (DEBUG_ERROR, "timeout reached while getting data", );
+	  debug (DEBUG_ERROR, "timeout reached while getting data");
 	}
     }
   if (XFER_ERROR != 0)

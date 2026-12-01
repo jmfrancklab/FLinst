@@ -3,3 +3,5 @@ option('conda_libs', type: 'string', value: 'UNSET!!', description: 'Path to Ana
 option('numpy', type: 'string', value: 'C:/ProgramData/Anaconda3/lib/site-packages/numpy/core/include', description: 'Path to NumPy headers')
 option('enable_spincore_pp', type: 'boolean', value: true, description: 'Enable SpinCore_pp compilation')
 
+
+option('spincore_backend', type: 'combo', choices: ['default', 'usb', 'pci'], value: 'default', description: 'SpinCore backend (default reads config_params.yaml)')

@@ -1,3 +1,4 @@
+/* FLInst alteration: bounded POSIX formatting; see License.txt. */
 #include <stdio.h>
 #include <time.h>
 #include <stdarg.h>
@@ -129,7 +130,7 @@ _debug (unsigned int severity, const char* function, unsigned int lineno, const 
 #ifdef __SPRINTF_S__
 	sprintf_s(fnbuf, sizeof(fnbuf), "%s:%d", function, lineno);
 #else
-	sprintf(fnbuf, sizeof(fnbuf), "%s:%d", function, lineno);
+	snprintf(fnbuf, sizeof(fnbuf), "%s:%d", function, lineno);
 #endif
 
 	fprintf (_log_fp, "%s %-28s", ftime, fnbuf);
