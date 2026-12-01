@@ -19,6 +19,9 @@ dependencies = [
     "PyYAML",
 ]
 
+[project.optional-dependencies]
+marcos = ["msgpack"]
+
 [tool.setuptools.package-data]
 SpinCore_pp = ["config_params.yaml"]
 

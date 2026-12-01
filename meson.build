@@ -23,6 +23,10 @@ environment.set('PATH', ';'.join(path_entries))
 
 # Install the pure Python packages
 py.install_sources(files([
+    'Marcos/__init__.py',
+    'Marcos/marcos.py',
+]), subdir: 'Marcos')
+py.install_sources(files([
     'SpinCore_pp/calibrate_clock_offset.py',
     'SpinCore_pp/run_FID_mw.py',
     'SpinCore_pp/calc_vdlist.py',

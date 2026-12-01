@@ -290,6 +290,21 @@ genesys_ip:
   section: network_params
   default: 192.168.0.199
   description: IP address of the genesys PS connection
+sdr_ip:
+  type: str
+  section: network_params
+  default: 192.168.2.4
+  description: IP address of the MaRCoS SDR board
+sdr_device:
+  type: str
+  section: network_params
+  default: rp-122
+  description: Device passed to the MaRCoS bitstream loader
+marcos_pack_path:
+  type: str
+  section: network_params
+  default: ~/git/marcos_pack
+  description: Folder containing marcos_client and marcos_extras
 prologix_ip:
   type: str
   section: network_params
