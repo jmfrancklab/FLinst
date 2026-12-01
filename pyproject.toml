@@ -1,7 +1,7 @@
 # run like this to install without building spincore:
 # pip install -e . --no-build-isolation --config-settings=setup-args="-Denable_spincore_pp=false"
 [build-system]
-requires = ["meson-python", "numpy", "setuptools", "swig"]
+requires = ["meson-python", "numpy", "setuptools", "swig", "PyYAML"]
 build-backend = "mesonpy"
 
 [project]
@@ -17,6 +17,8 @@ dependencies = [
     "h5py",
     "pyserial>=3.0",
     "PyYAML",
+    "pyspecdata",
+    "python-vxi11",
 ]
 
 [tool.setuptools.package-data]
@@ -31,9 +33,6 @@ FLInst = "Instruments.cmd:cmd"
 line-length = 79
 target-version = ['py311']
 preview = true
-
-[tool.mesonpy]
-setup-kwargs = { native_file = "cross_file.txt" }
 
 [tool.ruff]
 # your max‐line‐length stays at top level

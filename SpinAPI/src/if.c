@@ -1,3 +1,4 @@
+/* FLInst alteration: portable USB-only build; see License.txt. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,7 +97,7 @@ reg_write (unsigned int address, unsigned int data)
 unsigned int
 reg_read (unsigned int address)
 {
-  unsigned int ret;
+  unsigned int ret = 0;
 
   if (board[cur_board].is_usb)
     {
@@ -505,7 +506,7 @@ pb_set_shape_defaults (void)
 	}
 	else
     {
-		debug (DEBUG_ERROR, "This function is for DDS-II boards and DDS-I 12-19 only and does nothing on your board",);
+		debug (DEBUG_ERROR, "This function is for DDS-II boards and DDS-I 12-19 only and does nothing on your board");
 		return -1;
     }
 
@@ -518,7 +519,7 @@ pb_set_num_points (int num_points)
   debug (DEBUG_INFO, "using %d points", num_points);
 
   if (num_points > board[cur_board].num_points || num_points < 0) {
-      debug(DEBUG_ERROR, "Number of points out of range",);
+      debug(DEBUG_ERROR, "Number of points out of range");
 	  return -1;
   }
 
@@ -545,7 +546,7 @@ pb_set_scan_segments (int num_segments)
 
   if (num_segments < 1 || num_segments > 65535)
     {
-	  debug(DEBUG_ERROR, "Number of segments out of range", );
+	  debug(DEBUG_ERROR, "Number of segments out of range");
       return -1;
     }
 
@@ -574,7 +575,7 @@ SPINCORE_API int
 pb_scan_count (int reset)
 {
   if (!board[cur_board].supports_scan_count) {
-      debug (DEBUG_ERROR, "Your firmware revision does not support this feature", );
+      debug (DEBUG_ERROR, "Your firmware revision does not support this feature");
       return -1;
     }
 
@@ -764,26 +765,26 @@ pb_inst_radio (int freq, int cos_phase, int sin_phase, int tx_phase,
 
   if (board[cur_board].acquisition_disabled == 1)
     {
-      debug (DEBUG_ERROR, "Aquisition not supported, cos and sin phase registers ignored", );
+      debug (DEBUG_ERROR, "Aquisition not supported, cos and sin phase registers ignored");
     }
   else
     {
       if (cos_phase >= board[cur_board].num_phase0 || cos_phase < 0)
         {
-          debug (DEBUG_ERROR, "COS phase register out of range", );
+          debug (DEBUG_ERROR, "COS phase register out of range");
           return -1;
         }
 
       if (sin_phase >= board[cur_board].num_phase1 || sin_phase < 0)
         {
-          debug (DEBUG_ERROR, "SIN phase register out of range", );
+          debug (DEBUG_ERROR, "SIN phase register out of range");
           return -1;
         }
     }
 
   if (tx_phase >= board[cur_board].num_phase2 || tx_phase < 0)
     {
-      debug (DEBUG_ERROR, "TX phase register out of range", );
+      debug (DEBUG_ERROR, "TX phase register out of range");
       return -1;
     }
 
@@ -2125,7 +2126,7 @@ SPINCORE_API int
 pb_setup_cic (int dec_amount, int shift_amount, int m, int stages)
 {
   unsigned int word;
-  unsigned int ret;
+  unsigned int ret = 0;
 
   debug (DEBUG_INFO, "dec_amount=%d shift_amount=%d m=%d stages=%d",
 	 dec_amount, shift_amount, m, stages);
@@ -2150,7 +2151,7 @@ pb_setup_cic (int dec_amount, int shift_amount, int m, int stages)
 
   if (stages < 1 || stages > board[cur_board].cic_max_stages)
     {
-      debug (DEBUG_ERROR, "stages out of range", );
+      debug (DEBUG_ERROR, "stages out of range");
       return -1;
     }
 
@@ -2618,7 +2619,7 @@ pb_set_amp (float amp, int addr)
 
   if (!board[cur_board].supports_dds_shape)
     {
-      debug (DEBUG_ERROR, "DDS Shape capabilities not supported on this board", );
+      debug (DEBUG_ERROR, "DDS Shape capabilities not supported on this board");
       return -1;
     }
 

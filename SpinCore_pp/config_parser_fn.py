@@ -19,6 +19,8 @@ class configuration(object):
             registered_params_source, "r", encoding="utf-8"
         ) as param_file:
             loaded_params = yaml.safe_load(param_file)
+    # Installation choices never belong to active.ini acquisition state.
+    installation_defaults = loaded_params.pop("_installation", {})
     registered_params = {}
     for paramname in loaded_params.keys():
         registered_params[paramname] = (
@@ -82,6 +84,11 @@ class configuration(object):
         if key not in self._params.keys():
             converter, section, default, _ = self.registered_params[key]
             if default is None:
+                if (
+                    key == "adc_offset"
+                    and self.installation_defaults.get("backend") == "usb"
+                ):
+                    return None
                 raise KeyError(
                     f"You're asking for the '{key}' parameter, and it's not"
                     " set in the .ini file!\nFirst, ask yourself if you"

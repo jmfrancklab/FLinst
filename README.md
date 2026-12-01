@@ -14,9 +14,43 @@ Currently supported instruments include:
 
 ## Note on installation
 
-We assume you've followed the development install of pySpecData (which is required).  This gives most of the installation packages you need.
+The SpinCore backend defaults to USB in the `_installation` section of
+`SpinCore_pp/config_params.yaml`. These settings are build defaults, not
+acquisition parameters, and are not written to `active.ini`. The installed
+configuration records the backend actually compiled. Changing it requires a
+rebuild; there is no public board-selection function or automatic PCI fallback.
 
-You will **also** need: ``conda install -y -c conda-forge gxx_win-64 swig`` to provide the mingw c++ compiler.
+The USB build currently targets the SP7P TRX-I-50-75-300-AWG on macOS and
+requires Xcode Command Line Tools. Windows USB implementation is deferred.
+The native USB code is compiled into the Python extension, without a separate
+FTDI/PTS dependency. All physical instrument checks
+remain pending; native arm64 builds and simulated acquisitions are verified.
+
+For a Windows PCI installation, retain the existing MRI SpinAPI library/toolchain
+and select the backend explicitly:
+
+```sh
+pip install -e . --no-build-isolation \
+  --config-settings=setup-args="-Dspincore_backend=pci"
+```
+
+USB board index defaults to `0` within the RadioProcessor USB enumeration.
+The legacy PCI adapter retains its existing board `0` behavior. Imports do not
+open hardware; the first hardware command initializes the configured board.
+
+USB ADC calibration differs from PCI: prepare a zero-signal input as specified
+by the board manual, call `SpinCore_pp.adc_offset()` to latch the correction,
+then pass `adcOffset=None` to existing experiment calls. Its returned readback
+is diagnostic, not a numeric correction to save in `active.ini`. An absent
+`adc_offset` acquisition setting defaults to `None` on USB; an existing numeric
+PCI setting must be removed when migrating to USB. USB `tune()` starts the
+existing pulsed tuning pattern and returns; call `stopBoard()` to stop it.
+
+Use `get_integer_sampling_intervals()` before acquisition. The USB backend uses
+the vendor's default FIR-enabled sampling grid and checks the actual board's
+limits. Pulse-amplitude calibration must be verified on the USB setup.
+
+See the [v1.0 implementation plan and validation record](docsource/plans/spincore-usb-v1.0.md).
 
 ## note on SpinCore package:
 

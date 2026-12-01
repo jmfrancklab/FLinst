@@ -1,25 +1,17 @@
 project('FLinst', ['c', 'cpp'], version: '0.1.0')
 
-py = import('python').find_installation()
+py = import('python').find_installation(pure: false)
 fs = import('fs')
 message('Enable SpinCore_pp set to: ' + get_option('enable_spincore_pp').to_string())
 if get_option('enable_spincore_pp')
   message('SpinCore_pp build enabled!')
   subdir('SpinCore_pp')
+else
+  py.install_sources('SpinCore_pp/config_params.yaml', subdir: 'SpinCore_pp')
 endif
 
 # Set environment variables correctly
 environment = environment()
-
-# Properly formatted PATH string
-path_entries = [
-    'C:/ProgramData/Anaconda3/MinGW/bin',
-    'C:/ProgramData/Anaconda3/',
-    'C:/ProgramData/Anaconda3/scripts/',
-    'C:/ProgramData/Anaconda3/Library/bin',
-    'C:/ProgramData/Anaconda3/MinGW/bin'
-]
-environment.set('PATH', ';'.join(path_entries))
 
 # Install the pure Python packages
 py.install_sources(files([
@@ -49,7 +41,6 @@ py.install_sources(files([
     'SpinCore_pp/test_CPMG_params.py',
     'SpinCore_pp/run_STE.py',
     'SpinCore_pp/config_parser_fn.py',
-    'SpinCore_pp/config_params.yaml',
     'SpinCore_pp/GDS.py',
     'SpinCore_pp/run_STE_mw.py',
     'SpinCore_pp/power_helper.py',

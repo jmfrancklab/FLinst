@@ -82,8 +82,9 @@ def generic(
     indirect_len: int
         size of indirect axis.
         Used to allocate space for the data once the first scan is run.
-    adcOffset: int
-        offset of ADC acquired with SpinCore_apps/C_examples/adc_offset.exe
+    adcOffset: int or None
+        PCI numeric ADC correction; use None on USB to retain the hardware
+        correction latched by SpinCore_pp.adc_offset().
     carrierFreq_MHz: float
         carrier frequency to be set in MHz
     nPoints: int

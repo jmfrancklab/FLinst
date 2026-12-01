@@ -25,7 +25,7 @@ char *get_time()
     return ctime(&ltime);
 }
 
-void pause(void)
+void flinst_pause(void)
 {
     printf("Press enter to exit...");
     // flushing input stream
@@ -37,7 +37,7 @@ DWORD error_catch(int error, int line_number)
 {
     if( error != 0) {
         printf("ERROR CODE 0x%X AT LINE NUMBER %d\n", error, line_number);
-        pause();
+        flinst_pause();
         exit(1);
     }
     return error;
@@ -401,7 +401,7 @@ void tune(double carrier_freq)
    ERROR_CATCH(spmri_start());
 
 
-   pause();
+   flinst_pause();
 
    // Stops the board by resetting it
    ERROR_CATCH(spmri_stop());

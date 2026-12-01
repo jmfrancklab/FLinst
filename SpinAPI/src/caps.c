@@ -1,3 +1,4 @@
+/* FLInst alteration: portable USB-only build; see License.txt. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -508,7 +509,7 @@ get_caps (BOARD_INFO * board, int dev_id)
 	  break;
 
 	default:
-    debug (DEBUG_INFO, "Attempting to read at RPG firmware address...",);
+    debug (DEBUG_INFO, "Attempting to read at RPG firmware address...");
     firmware_id_save = firmware_id;
 	  firmware_id = reg_read_simple (REG_FIRMWARE_ID_RPG);
     debug (DEBUG_INFO, "FWID@%u: firmware_id=0x%.8x", REG_FIRMWARE_ID_RPG, firmware_id);

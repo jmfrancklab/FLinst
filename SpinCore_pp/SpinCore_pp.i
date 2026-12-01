@@ -2,7 +2,7 @@
 %{
 #define SWIG_FILE_WITH_INIT
 extern char *get_time();
-extern void pause(void);
+extern void flinst_pause(void);
 extern int configureTX(int adcOffset, double carrierFreq_MHz, double* tx_phases, int nPhases, double amplitude, unsigned int nPoints);
 extern double configureRX(double SW_kHz, unsigned int nPoints, unsigned int nScans, unsigned int nEchoes, unsigned int nPhaseSteps);
 extern int init_ppg();
@@ -15,9 +15,35 @@ extern void stopBoard();
 extern int adc_offset();
 extern void getData(int* output_array, int length, unsigned int nPoints, unsigned int nEchoes, unsigned int nPhaseSteps);
 %}
+%rename(pause) flinst_pause;
 %include "numpy.i"
+#ifdef FLINST_USB
+%constant char *_backend = "usb";
+%exception {
+    $action
+    if (PyErr_Occurred()) SWIG_fail;
+}
+%typemap(in) int adcOffset {
+    if ($input != Py_None) {
+        PyErr_SetString(PyExc_ValueError,
+            "USB adcOffset must be None; use adc_offset() for hardware calibration");
+        SWIG_fail;
+    }
+    $1 = 0;
+}
+%{
+extern void _shutdown(void);
+%}
+extern void _shutdown(void);
+%pythoncode %{
+import atexit
+atexit.register(_shutdown)
+%}
+#else
+%constant char *_backend = "pci";
+#endif
 extern char *get_time();
-extern void pause(void);
+extern void flinst_pause(void);
 %init %{
     import_array();
 %}
@@ -26,6 +52,7 @@ extern int configureTX(int adcOffset, double carrierFreq_MHz, double* tx_phases,
 extern double configureRX(double SW_kHz, unsigned int nPoints, unsigned int nScans, unsigned int nEchoes, unsigned int nPhaseSteps);
 extern int init_ppg();
 extern int stop_ppg();
+#ifndef FLINST_USB
 %exception ppg_element{
     $action
     if (result){
@@ -33,6 +60,7 @@ extern int stop_ppg();
         return NULL;
     }
 }
+#endif
 %varargs(int secondarg=0) ppg_element;
 extern int ppg_element(char *str_label, double firstarg, ...);
 %pythoncode %{
@@ -102,6 +130,7 @@ def apply_cycles(ppg_in,list_of_cycles_found):
         logging.debug("FOUND NO CYCLING ELEMENTS")
         return ppg_in,list_of_cycles_found
 def load(args):
+    marker_names.clear()
     ppg_list = []
     for a_tuple in args:
         if a_tuple[0] == 'marker':

@@ -43,3 +43,6 @@ int usb_reset_gpif (int dev_num);
 #define EP6IN  0x86
 
 #endif /*USB_H_ */
+
+/* FLInst: sticky transport error for calls whose vendor API returns void. */
+extern int flinst_usb_failed;
