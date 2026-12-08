@@ -23,7 +23,6 @@ class TestReflectionConnection(unittest.TestCase):
         self.source.setUp()
         self.addCleanup(self.source.doCleanups)
         self.config = types.ModuleType("Instruments.microwave_reflection_gui")
-        self.config.SOURCE_SERIAL = "12345"
         self.config.PROLOGIX_IP = "test.invalid"
         self.config.PROLOGIX_PORT = 1234
         self.config.GIGATRONICS_ADDRESS = 13

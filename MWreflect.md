@@ -47,19 +47,33 @@ dependencies. Opening a window never opens instrument connections.
 
 ## Connections and USB access
 
-Edit the constants at the top of
-`Instruments/microwave_reflection_gui.py`:
+Edit `[network_params]` in `active.ini` in the directory from which you
+launch the application. The supplied `examples/active.ini` contains:
 
-| Constant | Value to supply |
-| --- | --- |
-| `SOURCE_SERIAL` | USB serial string; `None` selects a sole matching source |
-| `PROLOGIX_IP` | Controller IP address on the bench network |
-| `PROLOGIX_PORT` | TCP port, normally `1234` |
-| `GIGATRONICS_ADDRESS` | Actual 8541C GPIB address, from 0 through 30 |
+```ini
+[network_params]
+prologix_ip = 192.168.0.162
+prologix_port = 1234
+gigatronics_address = 7
+```
 
-The GUI displays these values but cannot edit them. With a non-editable
-installation, configure the checkout before installation, or reinstall
-after changing the constants. Preferences never override these constants.
+The source is always selected automatically. Connect exactly one matching
+USB source; zero or multiple sources cause an error. No source serial
+setting is needed; any old `source_serial` entry is ignored.
+The GPIB address must be 0–30.
+The GUI displays these values but cannot edit them. Settings are read at
+startup; restart after editing, with no reinstall needed. Qt preferences
+never override connections. A missing file or missing IP/address leaves
+acquisition disabled; malformed integer settings cause a startup error.
+Reading this file does not import SpinCore or connect to instruments.
+
+For the supplied configuration, launch from the repository's examples:
+
+```bash
+cd examples
+FLInst MWreflect
+```
+
 Use the meter's native 8541C GPIB mode, not an HP emulation mode.
 
 On Windows and macOS, use the HIDAPI package and the source's USB connection.
@@ -79,13 +93,13 @@ group-based permissions. The rules have not yet been tested on a Linux bench.
 
 ## Connection-only check
 
-After configuring the same connection constants above, run:
+From the same directory containing `active.ini`, run:
 
 ```bash
 python -m Instruments.mwreflect_connection
 ```
 
-The diagnostic imports the GUI module for its constants but creates no
+The diagnostic imports the GUI module for its INI settings but creates no
 window. It reports each instrument separately and exits with status 0 only
 when both checks and cleanup succeed; failures return 1. It uses USB
 identification and limit queries and verifies source RF off on entry and
@@ -97,8 +111,8 @@ No instrument reset, calibration, or zero command is sent.
 
 This confirms source and meter communication, not sensor health or RF
 delivery. A failed source check cannot establish that its output is off.
-Connection settings remain code-only. A non-editable installation must be
-reinstalled after these changes. No hardware result has been recorded.
+Connection settings remain editable only in `active.ini`, outside the GUI.
+No hardware result has been recorded.
 
 For a separate low-power CW bench check, connect the source RF output to
 the **80401A RF input**, with the sensor connected to the 8541C. The sensor
@@ -164,7 +178,7 @@ timeout and requires bench investigation.
 separate nodes `sweep_001`, `sweep_002`, and so on, oldest first. Each node has
 its frequency axis in Hz, reflected power in dBm, settings, instrument
 identification, UTC timestamps, completion status, errors, and RF-off status.
-An empty configured source serial means automatic selection; the actual
+The empty source serial setting records automatic selection; the actual
 source serial is stored in `source_identification`. The sensor model is a
 configured value, not a queried sensor identification.
 

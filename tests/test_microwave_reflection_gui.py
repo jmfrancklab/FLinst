@@ -1,4 +1,5 @@
 import importlib.util
+import contextlib
 import pathlib
 import sys
 import tempfile
@@ -98,7 +99,7 @@ class TestReflectionGUI(unittest.TestCase):
         )
         self.assertEqual(self.window.axes.xaxis.label.get_color(), "white")
 
-    def test_explicit_range_power_and_code_configuration_are_required(self):
+    def test_explicit_range_power_and_connections_are_required(self):
         self.window.textbox1.setText("5")
         self.window.textbox2.setText("7")
         self.assertFalse(self.window.draw_button.isEnabled())
@@ -136,6 +137,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.bench.hook = self.pause_second_read
         self.window.draw_button.click()
         first_worker = self.window.worker
+        self.assertIsNone(first_worker.settings["source_serial"])
         self.window.on_recapture()
         self.assertIs(self.window.worker, first_worker)
         self.assertFalse(self.window.textbox1.isEnabled())
@@ -743,6 +745,59 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(
             qt6w.QMessageBox.warning.call_args.args[1], "Settings not saved"
         )
+
+
+class TestReflectionConfiguration(unittest.TestCase):
+    def test_ini_connections_without_hardware_or_configuration_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                contextlib.chdir(directory),
+                mock.patch(
+                    "socket.socket", side_effect=AssertionError("Network I/O")
+                ),
+            ):
+                config_path = pathlib.Path("active.ini")
+                for serial in ["", "None", "0012345"]:
+                    with self.subTest(serial=serial):
+                        contents = (
+                            "[network_params]\n"
+                            f"source_serial = {serial}\n"
+                            "prologix_ip = 192.168.0.162\n"
+                            "prologix_port = 1234\n"
+                            "gigatronics_address = 7\n"
+                            "[acq_params]\namplitude = 0.2\n"
+                        )
+                        config_path.write_text(contents)
+                        module = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(module)
+                        self.assertFalse(hasattr(module, "SOURCE_SERIAL"))
+                        self.assertEqual(module.PROLOGIX_IP, "192.168.0.162")
+                        self.assertEqual(module.PROLOGIX_PORT, 1234)
+                        self.assertEqual(module.GIGATRONICS_ADDRESS, 7)
+                        self.assertEqual(config_path.read_text(), contents)
+
+    def test_missing_ini_and_invalid_integer_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                contextlib.chdir(directory),
+                mock.patch(
+                    "socket.socket", side_effect=AssertionError("Network I/O")
+                ),
+            ):
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self.assertFalse(hasattr(module, "SOURCE_SERIAL"))
+                self.assertIsNone(module.PROLOGIX_IP)
+                self.assertIsNone(module.GIGATRONICS_ADDRESS)
+                self.assertEqual(module.PROLOGIX_PORT, 1234)
+                self.assertFalse(pathlib.Path("active.ini").exists())
+                for key in ["prologix_port", "gigatronics_address"]:
+                    with self.subTest(key=key):
+                        pathlib.Path("active.ini").write_text(
+                            f"[network_params]\n{key} = invalid\n"
+                        )
+                        with self.assertRaises(ValueError):
+                            spec.loader.exec_module(module)
 
 
 if __name__ == "__main__":

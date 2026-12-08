@@ -5,6 +5,7 @@ under a public-domain license.
 """
 
 import sys
+import configparser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import PySide6.QtCore as qt6c
@@ -14,11 +15,17 @@ import matplotlib.backends.backend_qtagg as mqt6ag
 from matplotlib.figure import Figure
 from matplotlib.ticker import AutoLocator
 
-# {{{ Set instrument connection details here, not in the GUI.
-SOURCE_SERIAL = None
-PROLOGIX_IP = None
-PROLOGIX_PORT = 1234
-GIGATRONICS_ADDRESS = None
+# {{{ Read connections from the working directory, as MWtune does, without
+#     importing SpinCore. Missing settings leave acquisition disabled.
+config = configparser.ConfigParser(interpolation=None)
+config.read("active.ini")
+PROLOGIX_IP = (
+    config.get("network_params", "prologix_ip", fallback="").strip() or None
+)
+PROLOGIX_PORT = config.getint("network_params", "prologix_port", fallback=1234)
+GIGATRONICS_ADDRESS = config.getint(
+    "network_params", "gigatronics_address", fallback=None
+)
 # }}}
 
 
@@ -242,7 +249,7 @@ class ReflectionWindow(qt6w.QMainWindow):
                 float(self.textbox1.text()) * 1e9,
                 float(self.textbox2.text()) * 1e9,
                 float(self.textbox_power.text()),
-                source_serial=SOURCE_SERIAL,
+                source_serial=None,
                 prologix_ip=PROLOGIX_IP,
                 prologix_port=PROLOGIX_PORT,
                 gpib_address=GIGATRONICS_ADDRESS,
@@ -380,7 +387,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.on_stop()
             event.ignore()
             return
-        # Connection values remain exclusively in the code constants above.
+        # Connection values come only from active.ini, never Qt preferences.
         for key, widget in [
             ("start_GHz", self.textbox1),
             ("stop_GHz", self.textbox2),
@@ -493,11 +500,11 @@ class ReflectionWindow(qt6w.QMainWindow):
                 action.setToolTip("Save the displayed figure as PNG.")
         # }}}
 
-        # {{{ Display connection constants without editable controls.
+        # {{{ Display connection settings without editable controls.
         connection_box = qt6w.QGroupBox("Connections")
         connection_form = qt6w.QFormLayout(connection_box)
         for label, value in [
-            ("Source serial", SOURCE_SERIAL or "Auto (single device)"),
+            ("Source selection", "Auto (single device)"),
             ("Prologix IP", PROLOGIX_IP),
             ("TCP port", PROLOGIX_PORT),
             ("8541C GPIB address", GIGATRONICS_ADDRESS),
@@ -571,7 +578,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             w.setEnabled(False)
             self.button_vbox.addWidget(w)
         self.draw_button.setToolTip(
-            "Enter frequency limits and power; configure connections in code."
+            "Enter frequency limits and power; set connections in active.ini."
         )
         self.draw_button.clicked.connect(self.on_recapture)
         self.repeat_button.setToolTip("Repeat sweeps until Stop or an error.")
@@ -617,7 +624,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.status_text = qt6w.QLabel(
             "Enter frequency limits and power to acquire."
             if PROLOGIX_IP and GIGATRONICS_ADDRESS is not None
-            else "Configure Prologix IP and GPIB address in code."
+            else "Set Prologix IP and GPIB address in active.ini."
         )
         self.status_text.setWordWrap(True)
         self.statusBar().addWidget(self.status_text, 1)

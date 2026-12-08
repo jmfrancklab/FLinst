@@ -4,9 +4,8 @@ import traceback
 
 
 def main():
-    # {{{ Reuse the code-only GUI configuration without creating a window.
+    # {{{ Reuse the GUI's active.ini configuration without creating a window.
     from Instruments.microwave_reflection_gui import (
-        SOURCE_SERIAL,
         PROLOGIX_IP,
         PROLOGIX_PORT,
         GIGATRONICS_ADDRESS,
@@ -20,7 +19,7 @@ def main():
         or type(GIGATRONICS_ADDRESS) is not int
         or not 0 <= GIGATRONICS_ADDRESS <= 30
     ):
-        print("FAIL: Configure the connection constants in the GUI module.")
+        print("FAIL: Configure [network_params] in active.ini.")
         return 1
     # }}}
 
@@ -28,7 +27,7 @@ def main():
     try:
         from Instruments.minicircuits_ssg import MiniCircuitsSSG
 
-        with MiniCircuitsSSG(serial_number=SOURCE_SERIAL) as source:
+        with MiniCircuitsSSG() as source:
             identity = (
                 f"{source.model}, serial {source.serial_number}, "
                 f"firmware {source.firmware}"
