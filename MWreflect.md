@@ -52,7 +52,7 @@ launch the application. The supplied `examples/active.ini` contains:
 
 ```ini
 [network_params]
-prologix_ip = 192.168.0.162
+prologix_ip = 192.168.0.168
 prologix_port = 1234
 gigatronics_address = 7
 ```
@@ -112,7 +112,7 @@ No instrument reset, calibration, or zero command is sent.
 This confirms source and meter communication, not sensor health or RF
 delivery. A failed source check cannot establish that its output is off.
 Connection settings remain editable only in `active.ini`, outside the GUI.
-No hardware result has been recorded.
+The macOS connection-only hardware result is recorded below.
 
 For a separate low-power CW bench check, connect the source RF output to
 the **80401A RF input**, with the sensor connected to the 8541C. The sensor
@@ -207,7 +207,7 @@ or before old traces leave the six-trace history.
 
 | Platform | Installation / GUI | USB / bench measurements |
 | --- | --- | --- |
-| macOS Apple Silicon | Wheel and installed CLI verified with native Cocoa and offscreen Qt | HIDAPI enumeration ran; no matching source visible. Instrument readback and RF sweeps pending. |
+| macOS Apple Silicon | Wheel and installed CLI verified with native Cocoa and offscreen Qt | Source and 8541C identification passed; source limits and RF-off cleanup verified. RF-on and measurements pending. |
 | Windows | Not run; environment unavailable | Not run |
 | Linux | Not run; environment unavailable | Not run |
 
@@ -219,13 +219,35 @@ Matplotlib 3.11.2, pyspecdata 0.9.45.19, and HIDAPI 0.16.0.
 All 72 focused tests passed there with controlled instrument substitutes.
 This verifies software behavior, not measurement accuracy or hardware support.
 
+The subsequent macOS connection-only test passed on 2026-12-08 using the
+installed package in `/Users/atahan/.venv`. The source identified as
+SSG-5N9G-RC, serial `12508130020`, firmware `2 112 6EA2`. Its USB serial
+descriptor was empty; SCPI supplied the serial. Its bare frequency-limit
+responses were `5000.000000` and `9000.000000` MHz. The driver now accepts
+these observed formats while still rejecting conflicting nonempty serials.
+The updated regression suite passed 84 tests and 103 subtests.
+
+Prologix responded at `192.168.0.168:1234` with version `01.06.06.00`;
+the previous `.162` address did not respond. At GPIB address 7, the meter
+identified as `GIGA-TRONICS,8541C,1833743,4.12`. Source RF-off and cleanup
+passed. No RF-on, frequency/power setting, or power measurement was sent.
+
+An RF-off setup check subsequently isolated ESR 160 (power-on plus command
+error) to `CH 1 EN`. This 8541C firmware 4.12 also rejected `CH1EN`, with
+ESR 032 and entry error 91. MWreflect now uses `AP` for sensor A without
+the unsupported display-channel command. `TR0`, `AP`, `CW A`, `LG`, `RL0`,
+`AE OF0`, `AE FA`, and `AE FR 6000000000 HZ` each returned ESR 000 on the
+bench. Setup errors now identify the last command and stop before RF-on.
+This check did not trigger a reading or enable RF; a full sweep remains
+pending.
+
 For each OS, finish acceptance by recording the instrument serials, versions,
 USB identification and RF-off settings readback, and the verified bench band
 and power. Then separately verify RF switching with the setup ready, compare
 a matched load and a known resonator, and increase settling time to check
 that the measured dip position is stable. Exercise Stop, repeat, reconnect,
 and close during acquisition, and inspect exported HDF5/PNG files. These
-hardware acceptance steps are still pending on all three platforms.
+remaining RF measurement acceptance steps are pending on all three platforms.
 
 [psp]: https://jmfrancklab.github.io/pyspecdata/
 [udev]: https://github.com/libusb/hidapi/blob/master/udev/69-hid.rules

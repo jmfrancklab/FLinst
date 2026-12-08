@@ -156,6 +156,33 @@ class TestMiniCircuitsSSG(unittest.TestCase):
             with self.assertRaises(ValueError):
                 source.set_power(20)
 
+    def test_empty_usb_serial_uses_scpi_identity_and_disables_rf(self):
+        for usb_serial in ["", None]:
+            with self.subTest(usb_serial=usb_serial):
+                self.hid.enumerate.return_value[0][
+                    "serial_number"
+                ] = usb_serial
+                self.usb.replies[":SN?"] = "SN=12508130020"
+                with driver.MiniCircuitsSSG() as source:
+                    self.assertEqual(source.serial_number, "12508130020")
+                    self.assertFalse(source.get_rf())
+                self.assertTrue(self.usb.closed)
+
+    def test_empty_scpi_serial_is_rejected_even_without_usb_serial(self):
+        self.hid.enumerate.return_value[0]["serial_number"] = ""
+        self.usb.replies[":SN?"] = "SN="
+        with self.assertRaisesRegex(ValueError, "empty SCPI serial"):
+            driver.MiniCircuitsSSG()
+        self.assertTrue(self.usb.closed)
+        self.assertFalse(any(b":PWR" in p for p in self.usb.packets))
+
+    def test_bare_frequency_limits_are_in_mhz(self):
+        self.usb.replies[":FREQ:MIN?"] = "5000.000000"
+        self.usb.replies[":FREQ:MAX?"] = "9000.000000"
+        with driver.MiniCircuitsSSG() as source:
+            self.assertEqual(source.frequency_limits, (5e9, 9e9))
+        self.assertFalse(self.usb.rf)
+
     def test_reported_limits_cannot_expand_guaranteed_range(self):
         self.usb.replies.update(
             {
@@ -173,7 +200,7 @@ class TestMiniCircuitsSSG(unittest.TestCase):
         for command, value in [
             (":FREQ:MIN?", "nan MHz"),
             (":FREQ:MIN?", "10 GHz"),
-            (":FREQ:MIN?", "5000"),
+            (":FREQ:MIN?", "5000 MHz invalid"),
             (":PWR:MAX?", "inf"),
             (":PWR:MAX?", "-60"),
         ]:

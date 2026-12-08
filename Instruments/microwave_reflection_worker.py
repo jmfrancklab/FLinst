@@ -83,7 +83,7 @@ class ReflectionWorker(qt6c.QThread):
         """Request cancellation without touching any instrument."""
         self.cancel.set()
 
-    def check_meter(self, meter):
+    def check_meter(self, meter, command=None):
         """Reject command, execution, and measurement errors (ESR bits 3–5)."""
         meter.write("*ESR?")
         response = meter.readline(complete=True)
@@ -95,7 +95,10 @@ class ReflectionWorker(qt6c.QThread):
             raise ValueError(f"Malformed meter status: {response!r}")
         status = int(response)
         if status > 255 or status & 0x38:
-            raise ValueError(f"Gigatronics reported error status {status}")
+            context = f" after {command!r}" if command else ""
+            raise ValueError(
+                f"Gigatronics reported error status {status}{context}"
+            )
 
     def run(self):
         source = meter = connection = data = None
@@ -157,8 +160,8 @@ class ReflectionWorker(qt6c.QThread):
             # }}}
 
             # {{{ Select raw CW sensor A power with a fresh automatic average.
+            #     The 8541C firmware 4.12 rejects CH 1 EN; AP selects sensor A.
             for command in [
-                "CH 1 EN",
                 "AP",
                 "CW A",
                 "LG",
@@ -169,7 +172,7 @@ class ReflectionWorker(qt6c.QThread):
                 if self.cancel.is_set():
                     return
                 meter.write(command)
-            self.check_meter(meter)
+                self.check_meter(meter, command)
             source.set_power(self.settings["power_dBm"])
             data.set_prop("source_power_readback_dBm", source.get_power())
             if not np.isclose(

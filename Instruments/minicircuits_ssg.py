@@ -46,8 +46,15 @@ class MiniCircuitsSSG:
             if self.model != "SSG-5N9G-RC":
                 raise ValueError(f"Expected SSG-5N9G-RC, got {self.model!r}")
             self.serial_number = self.respond(":SN?").removeprefix("SN=")
-            if self.serial_number != devices[0]["serial_number"]:
-                raise ValueError("USB and SCPI serial numbers disagree")
+            if not self.serial_number:
+                raise ValueError("Source returned an empty SCPI serial")
+            # Some sources expose no USB serial descriptor; use SCPI then.
+            usb_serial = devices[0]["serial_number"]
+            if usb_serial and self.serial_number != usb_serial:
+                raise ValueError(
+                    "USB and SCPI serial numbers disagree: "
+                    f"USB={usb_serial!r}, SCPI={self.serial_number!r}"
+                )
             self._identified = True
             self.set_rf(False)
             self.firmware = self.respond(":FIRMWARE?")
@@ -55,7 +62,11 @@ class MiniCircuitsSSG:
             # {{{ Intersect the reported limits with the guaranteed range.
             frequency_limits = []
             for limit in ["MIN", "MAX"]:
-                value, unit = self.respond(f":FREQ:{limit}?").split()
+                fields = self.respond(f":FREQ:{limit}?").split()
+                # Bare replies use MHz, like :FREQ? on firmware 2 112.
+                value, unit = (
+                    (fields[0], "MHz") if len(fields) == 1 else fields
+                )
                 frequency_limits.append(
                     float(value)
                     * {"hz": 1, "khz": 1e3, "mhz": 1e6, "ghz": 1e9}[

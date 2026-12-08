@@ -192,6 +192,32 @@ class TestReflectionWorker(unittest.TestCase):
         self.progress[0][0].data[0] = 100
         self.assertEqual(data.data[0], -10)
 
+    def test_8541c_setup_does_not_send_unsupported_display_channel_command(
+        self,
+    ):
+        def reject_display_channel(event):
+            if event == ("write", "CH 1 EN"):
+                self.status = "160"
+
+        self.hook = reject_display_channel
+        data = self.run_worker()
+        self.assertFalse(self.errors)
+        self.assertTrue(data.get_prop("complete"))
+        self.assertIn(("write", "AP"), self.events)
+        self.assertNotIn(("write", "CH 1 EN"), self.events)
+
+    def test_setup_error_names_rejected_command_and_keeps_rf_off(self):
+        def reject_cw(event):
+            if event == ("write", "CW A"):
+                self.status = "160"
+
+        self.hook = reject_cw
+        data = self.run_worker()
+        self.assertIn("CW A", self.errors[0])
+        self.assertNotIn(("write", "LG"), self.events)
+        self.assertNotIn(("rf", True), self.events)
+        self.assertEqual(data.get_prop("rf_status"), "off")
+
     def test_cancel_before_start_opens_nothing(self):
         self.make_worker().stop()
         self.worker.start()
