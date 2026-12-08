@@ -1,0 +1,218 @@
+# MWreflect
+
+MWreflect displays raw reflected power in dBm versus frequency. It uses the
+Mini-Circuits **SSG-5N9G-RC over USB HID** and a **Gigatronics 8541C / 80401A
+over Prologix Ethernet–GPIB**. The GUI follows MWtune and runs without the
+instrument-control server or SpinCore's compiled extension. It does not
+measure phase or calibrated S11, normalize traces, or fit Q.
+
+## Installation without SpinCore
+
+Use Python 3.11 or later in an activated virtual environment. From this
+repository, run:
+
+```bash
+python -m pip install ".[mwreflect]" --config-settings=setup-args=-Denable_spincore_pp=false
+FLInst MWreflect
+```
+
+`-Denable_spincore_pp=false` is the existing Meson switch that skips SpinCore
+compilation. This path also skips C/C++ compiler detection for FLInst.
+The default remains `true` for existing SpinCore installations. Dependency
+packages may still need build tools if pip cannot find compatible wheels;
+follow the [pyspecdata installation instructions][psp] in that case.
+
+The optional `mwreflect` group supplies PySide6, Matplotlib, pyspecdata, and
+HIDAPI. It also supplies `python-vxi11` and, on Python 3.13+, `standard-xdrlib`
+because the existing `Instruments` package exports other instrument classes.
+MWreflect acquisition does not use VXI-11. Install **hidapi**, whose import
+name is `hid`; do not substitute the differently packaged `hid` project.
+
+For an editable development installation, install the build dependencies
+into that same environment first:
+
+```bash
+python -m pip install meson-python meson ninja numpy setuptools swig
+python -m pip install -e ".[mwreflect]" --no-build-isolation --config-settings=setup-args=-Denable_spincore_pp=false
+```
+
+Without launcher integration, the checkout can also open the GUI directly:
+
+```bash
+python Instruments/microwave_reflection_gui.py
+```
+
+Acquisition still requires the installed package and the `mwreflect`
+dependencies. Opening a window never opens instrument connections.
+
+## Connections and USB access
+
+Edit the constants at the top of
+`Instruments/microwave_reflection_gui.py`:
+
+| Constant | Value to supply |
+| --- | --- |
+| `SOURCE_SERIAL` | USB serial string; `None` selects a sole matching source |
+| `PROLOGIX_IP` | Controller IP address on the bench network |
+| `PROLOGIX_PORT` | TCP port, normally `1234` |
+| `GIGATRONICS_ADDRESS` | Actual 8541C GPIB address, from 0 through 30 |
+
+The GUI displays these values but cannot edit them. With a non-editable
+installation, configure the checkout before installation, or reinstall
+after changing the constants. Preferences never override these constants.
+Use the meter's native 8541C GPIB mode, not an HP emulation mode.
+
+On Windows and macOS, use the HIDAPI package and the source's USB connection.
+Do not replace the source's HID driver with a different USB transport.
+On Linux, an administrator may need to grant device access. Following
+[HIDAPI's udev guidance][udev], an example
+`/etc/udev/rules.d/70-mwreflect.rules` for this source is:
+
+```text
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="20ce", ATTRS{idProduct}=="0012", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="20ce", ATTRS{idProduct}=="0012", TAG+="uaccess"
+```
+
+Reload the rules and reconnect the USB cable. These rules grant access to
+the active local desktop user; remote sessions may need the administrator's
+group-based permissions. The rules have not yet been tested on a Linux bench.
+
+## Connection-only check
+
+After configuring the same connection constants above, run:
+
+```bash
+python -m Instruments.mwreflect_connection
+```
+
+The diagnostic imports the GUI module for its constants but creates no
+window. It reports each instrument separately and exits with status 0 only
+when both checks and cleanup succeed; failures return 1. It uses USB
+identification and limit queries and verifies source RF off on entry and
+exit. It never enables RF, sets frequency/power, or acquires power. The
+meter receives only `*IDN?`, using the existing GPIB transport directly to
+avoid the Gigatronics constructor's free-run/unit setup. Prologix setup
+includes `++ifc` (bus interface clear); use a dedicated idle controller.
+No instrument reset, calibration, or zero command is sent.
+
+This confirms source and meter communication, not sensor health or RF
+delivery. A failed source check cannot establish that its output is off.
+Connection settings remain code-only. A non-editable installation must be
+reinstalled after these changes. No hardware result has been recorded.
+
+For a separate low-power CW bench check, connect the source RF output to
+the **80401A RF input**, with the sensor connected to the 8541C. The sensor
+covers 10 MHz–18 GHz, measures CW through +20 dBm, and lists +23 dBm as
+maximum input, not a measurement target ([manual, Appendix B][meter]).
+The [source][source] has SMA female and the sensor Type-N male connectors:
+use a 50-ohm cable/adapter assembly rated for 5–9 GHz. Connect with RF off;
+prepare/zero/calibrate the sensor and set frequency correction. Start at
+6 GHz and -20 dBm CW, then compare the reading with the source setting
+minus cable/attenuator loss. Turn RF off before disconnecting. This is a
+transmitted-power check; it does not measure reflection dips.
+
+The GUI retains its stricter +20 dBm upper limit, so it also rejects all
+settings above the requested +22 dBm ceiling. This software limit does not
+protect against an externally enabled source or a different RF setup.
+
+[source]: https://www.minicircuits.com/pdfs/SSG-5N9G-RC.pdf
+
+## Bench preparation and acquisition
+
+1. With source RF off, connect the source to the circulator's input, the
+   resonator to the next port in its circulation direction, and the reflected
+   output to the 80401A. Follow the circulator's actual port markings.
+2. Confirm the circulator's usable band, cable/attenuator ratings, sensor
+   limits, and a suitable source power for this setup. The GUI's allowed
+   5–9 GHz and -50 to +20 dBm ranges are source limits, not approval of the
+   complete RF path. These bench inputs must be established before RF tests.
+3. Prepare, calibrate, and zero the sensor manually according to the
+   [8540C manual][meter] and the sensor instructions. Reconnect the reflection
+   path with RF off. MWreflect does not perform calibration or zeroing.
+4. Enter the frequency limits and source power. The editable starting
+   defaults are 101 points and 10 ms additional settling. Each frequency
+   is rounded to the source's 1 Hz resolution.
+5. Choose **Re-Capture** for one sweep or **Repeat** for successive sweeps.
+   The worker sets frequency, updates sensor frequency correction, waits,
+   triggers a fresh full average with `TR2`, and reads the reflected power.
+   Settings and saving are disabled while acquiring or repeating.
+6. **Stop** ends repetition and requests cancellation. A pending instrument
+   call must finish or time out before cleanup. Closing the window does the
+   same and waits for cleanup. A shutdown failure remains visible; an
+   unconfirmed RF-off result must be checked at the source.
+
+Each sweep owns its connections and performs RF-off cleanup before the
+next sweep. Prologix initialization uses the existing controller setup,
+including interface clear (`++ifc`); use a dedicated controller during a run.
+The worker selects sensor A, CW/log power, automatic averaging, and disables
+relative power and offsets. It checks the meter's error status and stops
+on malformed, nonfinite, sentinel, or failed readings. It never restarts
+automatically after an error.
+
+The last six traces, including a partial sweep, remain in memory with their
+own frequency grids. Older traces fade; interrupted/failed traces are dashed.
+Only the latest complete trace has a minimum marker. An endpoint minimum
+is explicitly marked as unresolved. Displayed sweep time includes connection
+setup, measurement, and cleanup; the additional settling setting alone does
+not determine refresh speed. The controller read timeout is 3 seconds and
+the TCP line deadline is 5 seconds; slow full averaging can cause a reported
+timeout and requires bench investigation.
+
+## Saving and preferences
+
+**Save Data** exports all retained traces through `nddata.hdf5_write` into
+separate nodes `sweep_001`, `sweep_002`, and so on, oldest first. Each node has
+its frequency axis in Hz, reflected power in dBm, settings, instrument
+identification, UTC timestamps, completion status, errors, and RF-off status.
+An empty configured source serial means automatic selection; the actual
+source serial is stored in `source_identification`. The sensor model is a
+configured value, not a queried sensor identification.
+
+Example readback:
+
+```python
+from pyspecdata import nddata_hdf5
+
+trace = nddata_hdf5("reflection.h5/sweep_001", directory="/path/to/data")
+print(trace.get_prop("status"), trace.get_units())
+```
+
+**Save Plot**, including the toolbar's Save action, exports the displayed
+figure to PNG with its dark background and white labels. Both save dialogs
+can be cancelled; replacing a file requires confirmation. Exports are written
+to a temporary file before replacement so a failed write preserves the old
+file. Save while idle to keep the trace collection and plot consistent.
+
+Sweep limits, power, point count, settling, and grid preference are restored
+through application-specific Qt settings (`FLInst` / `MWreflect`, INI format).
+They are separate from `active.ini`. Restoring them never starts a sweep or
+enables RF. Trace history is not persisted automatically; save before closing
+or before old traces leave the six-trace history.
+
+## Acceptance record — 2026-12-08
+
+| Platform | Installation / GUI | USB / bench measurements |
+| --- | --- | --- |
+| macOS Apple Silicon | Wheel and installed CLI verified with native Cocoa and offscreen Qt | HIDAPI enumeration ran; no matching source visible. Instrument readback and RF sweeps pending. |
+| Windows | Not run; environment unavailable | Not run |
+| Linux | Not run; environment unavailable | Not run |
+
+The macOS wheel built with SpinCore disabled and deliberately invalid C/C++
+compiler paths. Its installed CLI opened and closed with server and SpinCore
+imports blocked and network/USB startup access forbidden. `pip check` passed.
+The verification environment used Python 3.13, PySide6 6.12.1,
+Matplotlib 3.11.2, pyspecdata 0.9.45.19, and HIDAPI 0.16.0.
+All 72 focused tests passed there with controlled instrument substitutes.
+This verifies software behavior, not measurement accuracy or hardware support.
+
+For each OS, finish acceptance by recording the instrument serials, versions,
+USB identification and RF-off settings readback, and the verified bench band
+and power. Then separately verify RF switching with the setup ready, compare
+a matched load and a known resonator, and increase settling time to check
+that the measured dip position is stable. Exercise Stop, repeat, reconnect,
+and close during acquisition, and inspect exported HDF5/PNG files. These
+hardware acceptance steps are still pending on all three platforms.
+
+[psp]: https://jmfrancklab.github.io/pyspecdata/
+[udev]: https://github.com/libusb/hidapi/blob/master/udev/69-hid.rules
+[meter]: https://www.artisantg.com/info/Gigatonics_8540C_Series_Manual.pdf

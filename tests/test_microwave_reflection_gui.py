@@ -113,6 +113,24 @@ class TestReflectionGUI(unittest.TestCase):
             self.assertFalse(self.window.draw_button.isEnabled())
         self.assertFalse(self.bench.events)
 
+    def test_excess_power_cannot_start_single_or_repeat_sweep(self):
+        self.enter_settings()
+        for power in ["20.1", "22", "22.1", "23", "100", "nan", "inf"]:
+            with self.subTest(power=power):
+                self.window.textbox_power.setText(power)
+                self.assertFalse(
+                    self.window.textbox_power.hasAcceptableInput()
+                )
+                self.assertFalse(self.window.draw_button.isEnabled())
+                self.assertFalse(self.window.repeat_button.isEnabled())
+                self.window.on_recapture()
+                self.window.on_repeat()
+                self.window.start_sweep()
+                self.assertIsNone(self.window.worker)
+                self.assertFalse(self.bench.events)
+        self.window.textbox_power.setText("20")
+        self.assertTrue(self.window.draw_button.isEnabled())
+
     def test_single_sweep_plots_progress_and_marks_measured_minimum(self):
         self.enter_settings()
         self.bench.hook = self.pause_second_read

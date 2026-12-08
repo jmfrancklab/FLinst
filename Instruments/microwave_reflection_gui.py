@@ -103,6 +103,15 @@ class ReflectionWindow(qt6w.QMainWindow):
 
     def on_textchange(self):
         self.update_controls()
+        if (
+            self.textbox_power.text()
+            and not self.textbox_power.hasAcceptableInput()
+        ):
+            self.status_text.setText(
+                "Source power must be between -50 and +20 dBm; "
+                "values above +22 dBm are prohibited."
+            )
+            return
         # Only change the displayed limits when both entries are valid.
         if not all(
             w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
@@ -221,6 +230,8 @@ class ReflectionWindow(qt6w.QMainWindow):
         if self.worker is not None or self.closing:
             return
         try:
+            if not self.textbox_power.hasAcceptableInput():
+                raise ValueError("Source power must be -50 to +20 dBm")
             # {{{ Support both direct script launch and package imports.
             if __package__:
                 from .microwave_reflection_worker import ReflectionWorker
@@ -517,7 +528,8 @@ class ReflectionWindow(qt6w.QMainWindow):
         for w in [self.textbox1, self.textbox2, self.textbox_power]:
             w.textChanged.connect(self.on_textchange)
         self.textbox_power.setToolTip(
-            "Enter a source power suitable for the resonator and sensor."
+            "Allowed: -50 to +20 dBm (below the requested +22 dBm ceiling). "
+            "Choose a power suitable for the resonator and sensor."
         )
         # }}}
 
