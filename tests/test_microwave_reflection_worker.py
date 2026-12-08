@@ -1,0 +1,373 @@
+import importlib.util
+import pathlib
+import sys
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+import numpy as np
+import PySide6.QtCore as qt6c
+from pyspecdata import nddata
+
+path = (
+    pathlib.Path(__file__).resolve().parents[1]
+    / "Instruments/microwave_reflection_worker.py"
+)
+spec = importlib.util.spec_from_file_location("reflection_worker", path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class TestReflectionWorker(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = qt6c.QCoreApplication.instance() or qt6c.QCoreApplication([])
+
+    def setUp(self):
+        self.events = []
+        self.threads = []
+        self.failures = {}
+        self.hook = None
+        self.powers = iter(["-10.0", "-30.0", "-12.0"])
+        self.status = "000"
+        self.identification = "GIGA-TRONICS,8541C,12345,3.00"
+        self.source = mock.Mock(
+            model="SSG-5N9G-RC", serial_number="123", firmware="C3"
+        )
+        self.source.get_power.return_value = -10.0
+        self.source.set_power.side_effect = lambda x: self.record("power", x)
+        self.source.set_freq.side_effect = self.set_frequency
+        self.source.get_freq.side_effect = lambda: self.frequency
+        self.source.set_rf.side_effect = lambda x: self.record("rf", x)
+        self.source.close.side_effect = lambda: self.record("source.close")
+        self.connection = mock.Mock()
+        self.connection.socket.sendall.side_effect = lambda x: self.record(
+            "controller", x
+        )
+        self.connection.close.side_effect = lambda: self.record("tcp.close")
+        self.meter = mock.Mock()
+        self.meter.write.side_effect = self.write_meter
+        self.meter.readline.side_effect = self.read_meter
+        self.meter.close.side_effect = lambda: self.record("meter.close")
+        self.factories = {
+            "MiniCircuitsSSG": mock.Mock(side_effect=self.open_source),
+            "prologix_connection": mock.Mock(side_effect=self.open_connection),
+            "gigatronics": mock.Mock(side_effect=self.open_meter),
+        }
+        replacements = {}
+        for filename, name in [
+            ("minicircuits_ssg", "MiniCircuitsSSG"),
+            ("gpib_eth", "prologix_connection"),
+            ("gigatronics", "gigatronics"),
+        ]:
+            replacement = types.ModuleType("Instruments." + filename)
+            setattr(replacement, name, self.factories[name])
+            replacements[replacement.__name__] = replacement
+        patcher = mock.patch.dict(sys.modules, replacements)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def record(self, *event):
+        self.events.append(event)
+        self.threads.append(threading.get_ident())
+        if self.hook is not None:
+            self.hook(event)
+        if event in self.failures:
+            raise self.failures[event]
+
+    def open_source(self, serial):
+        self.record("source.open")
+        return self.source
+
+    def open_connection(self, *args, **kwargs):
+        self.record("tcp.open")
+        return self.connection
+
+    def open_meter(self, *args):
+        self.record("meter.open")
+        return self.meter
+
+    def set_frequency(self, value):
+        self.record("frequency", value)
+        self.frequency = value
+
+    def write_meter(self, command):
+        self.record("write", command)
+        self.command = command
+
+    def read_meter(self, complete=False):
+        self.assertTrue(complete)
+        self.record("read", self.command)
+        if self.command == "*IDN?":
+            return self.identification
+        if self.command == "*ESR?":
+            return self.status
+        self.assertEqual(self.command, "TR2")
+        return next(self.powers)
+
+    def make_worker(self, **kwargs):
+        settings = dict(
+            start_Hz=5e9,
+            stop_Hz=7e9,
+            power_dBm=-10,
+            source_serial="123",
+            prologix_ip="test.invalid",
+            gpib_address=13,
+            points=3,
+            settling_ms=0,
+        )
+        settings.update(kwargs)
+        self.worker = module.ReflectionWorker(**settings)
+        self.results = []
+        self.errors = []
+        self.progress = []
+        self.worker.result.connect(
+            self.results.append, qt6c.Qt.DirectConnection
+        )
+        self.worker.failed.connect(
+            self.errors.append, qt6c.Qt.DirectConnection
+        )
+        self.worker.progress.connect(
+            lambda data, count: self.progress.append((data, count)),
+            qt6c.Qt.DirectConnection,
+        )
+        return self.worker
+
+    def run_worker(self, **kwargs):
+        self.make_worker(**kwargs).start()
+        self.assertTrue(self.worker.wait(5000))
+        self.assertEqual(len(self.results), 1)
+        return self.results[0]
+
+    def test_order_association_units_metadata_and_thread_ownership(self):
+        data = self.run_worker()
+        self.assertFalse(self.errors)
+        self.assertIsInstance(data, nddata)
+        np.testing.assert_array_equal(
+            data.getaxis("frequency"), [5e9, 6e9, 7e9]
+        )
+        np.testing.assert_array_equal(data.data, [-10, -30, -12])
+        self.assertEqual(data.get_units("frequency"), "Hz")
+        self.assertEqual(data.get_units(), "dBm")
+        self.assertEqual(data.get_prop("status"), "complete")
+        self.assertTrue(data.get_prop("complete"))
+        self.assertEqual(data.get_prop("rf_status"), "off")
+        self.assertEqual(data.get_prop("acq_params")["points"], 3)
+        self.assertEqual(
+            data.get_prop("meter_identification"), self.identification
+        )
+        self.assertEqual(
+            data.get_prop("source_identification")["serial"], "123"
+        )
+        self.assertGreaterEqual(data.get_prop("elapsed_s"), 0)
+        self.assertTrue(data.get_prop("started_utc").endswith("+00:00"))
+        self.assertEqual(len(set(self.threads)), 1)
+        self.assertNotEqual(self.threads[0], threading.get_ident())
+        self.factories["prologix_connection"].assert_called_once_with(
+            "test.invalid", 1234, timeout=5
+        )
+        for index, frequency in enumerate([5e9, 6e9, 7e9]):
+            offset = self.events.index(("frequency", frequency))
+            expected = [
+                ("frequency", frequency),
+                ("write", f"AE FR {frequency:.0f} HZ"),
+            ]
+            if index == 0:
+                expected += [("rf", True)]
+            expected += [
+                ("write", "TR2"),
+                ("read", "TR2"),
+                ("write", "*ESR?"),
+                ("read", "*ESR?"),
+            ]
+            self.assertEqual(
+                self.events[offset : offset + len(expected)], expected
+            )
+        self.assertEqual(
+            self.events[-3:],
+            [("source.close",), ("meter.close",), ("tcp.close",)],
+        )
+        self.assertEqual([len(d.data) for d, n in self.progress], [1, 2, 3])
+        self.progress[0][0].data[0] = 100
+        self.assertEqual(data.data[0], -10)
+
+    def test_cancel_before_start_opens_nothing(self):
+        self.make_worker().stop()
+        self.worker.start()
+        self.assertTrue(self.worker.wait(5000))
+        self.assertFalse(self.events)
+        self.assertEqual(self.results[0].get_prop("status"), "cancelled")
+        self.assertEqual(len(self.results[0].data), 0)
+
+    def test_cancel_after_one_point_retains_only_that_point(self):
+        self.make_worker()
+        self.worker.progress.connect(
+            lambda *_: self.worker.stop(), qt6c.Qt.DirectConnection
+        )
+        self.worker.start()
+        self.assertTrue(self.worker.wait(5000))
+        data = self.results[0]
+        np.testing.assert_array_equal(data.data, [-10])
+        self.assertFalse(data.get_prop("complete"))
+        self.assertEqual(data.get_prop("status"), "cancelled")
+        self.assertEqual(data.get_prop("rf_status"), "off")
+        self.assertNotIn(("frequency", 6e9), self.events)
+
+    def test_settling_is_interruptible_without_blocking_qt(self):
+        entered = threading.Event()
+        self.hook = lambda event: (
+            entered.set() if event == ("rf", True) else None
+        )
+        self.make_worker(settling_ms=10000).start()
+        self.assertTrue(entered.wait(2))
+        timer = qt6c.QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(self.worker.stop)
+        timer.start(10)
+        start = time.monotonic()
+        while self.worker.isRunning() and time.monotonic() - start < 2:
+            self.app.processEvents()
+            time.sleep(0.001)
+        self.worker.stop()
+        self.assertTrue(self.worker.wait(2000))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertNotIn(("write", "TR2"), self.events)
+        self.assertEqual(self.results[0].get_prop("rf_status"), "off")
+
+    def test_bad_reading_is_not_retried_or_appended(self):
+        for response in [
+            "bad",
+            "",
+            "nan",
+            "inf",
+            "-inf",
+            "-999.9",
+            "1 2",
+            "1_0",
+            "1e999",
+            "1e",
+            "-10 dBm",
+        ]:
+            with self.subTest(response=response):
+                self.powers = iter(["-10", response, "-12"])
+                data = self.run_worker()
+                np.testing.assert_array_equal(data.data, [-10])
+                self.assertEqual(data.get_prop("status"), "error")
+                self.assertEqual(data.get_prop("rf_status"), "off")
+                self.assertTrue(self.errors)
+
+    def test_each_trigger_waits_for_the_requested_settling(self):
+        times = []
+
+        def timestamp(event):
+            if event == ("rf", True) or (
+                event[0] == "write" and event[1].startswith("AE FR")
+            ):
+                times.append(time.monotonic())
+            if event == ("write", "TR2"):
+                self.assertGreaterEqual(time.monotonic() - times[-1], 0.02)
+
+        self.hook = timestamp
+        data = self.run_worker(settling_ms=20)
+        self.assertFalse(self.errors)
+        self.assertEqual(data.get_prop("status"), "complete")
+
+    def test_readback_mismatch_prevents_rf_enable(self):
+        for value in [np.nan, np.inf, 6e9]:
+            with self.subTest(value=value):
+                self.events.clear()
+                self.source.get_freq.side_effect = None
+                self.source.get_freq.return_value = value
+                self.run_worker()
+                self.assertTrue(self.errors)
+                self.assertNotIn(("rf", True), self.events)
+
+    def test_cancel_during_a_read_keeps_the_completed_point(self):
+        self.hook = lambda event: (
+            self.worker.stop() if event == ("read", "TR2") else None
+        )
+        data = self.run_worker()
+        np.testing.assert_array_equal(data.data, [-10])
+        self.assertEqual(data.get_prop("status"), "cancelled")
+        self.assertNotIn(("frequency", 6e9), self.events)
+
+    def test_measurement_error_rejects_an_otherwise_numeric_reading(self):
+        def error_on_read(event):
+            if event == ("read", "TR2"):
+                self.status = "008"
+
+        self.hook = error_on_read
+        data = self.run_worker()
+        self.assertEqual(len(data.data), 0)
+        self.assertIn("error status 8", self.errors[0])
+
+    def test_bad_status_or_identity_never_enables_rf(self):
+        for status in ["032", "016", "abc", "256", "0"]:
+            with self.subTest(status=status):
+                self.events.clear()
+                self.status = status
+                self.run_worker()
+                self.assertTrue(self.errors)
+                self.assertNotIn(("rf", True), self.events)
+        self.status = "000"
+        self.identification = "GIGA-TRONICS,8542C,12345,3.00"
+        self.events.clear()
+        self.run_worker()
+        self.assertNotIn(("rf", True), self.events)
+
+    def test_failures_and_cleanup_notes_reach_the_caller(self):
+        self.failures[("read", "TR2")] = TimeoutError("meter timeout")
+        self.failures[("source.close",)] = RuntimeError("RF unconfirmed")
+        self.failures[("meter.close",)] = OSError("meter cleanup")
+        data = self.run_worker()
+        self.assertEqual(data.get_prop("rf_status"), "unconfirmed")
+        self.assertEqual(data.get_prop("status"), "error")
+        for message in ["meter timeout", "RF unconfirmed", "meter cleanup"]:
+            self.assertIn(message, self.errors[0])
+        self.assertEqual(self.events[-1], ("tcp.close",))
+
+    def test_open_failure_closes_previously_opened_instruments(self):
+        self.failures[("tcp.open",)] = TimeoutError("controller timeout")
+        data = self.run_worker()
+        self.assertEqual(self.events[-1], ("source.close",))
+        self.assertEqual(data.get_prop("rf_status"), "off")
+        self.assertNotIn(("rf", True), self.events)
+
+    def test_source_settings_failure_preserves_partial_trace(self):
+        self.failures[("frequency", 6e9)] = OSError("USB disconnected")
+        data = self.run_worker()
+        np.testing.assert_array_equal(data.data, [-10])
+        self.assertIn("USB disconnected", self.errors[0])
+
+    def test_source_cleanup_failure_after_all_points_is_still_an_error(self):
+        self.failures[("source.close",)] = RuntimeError("RF unconfirmed")
+        data = self.run_worker()
+        self.assertEqual(len(data.data), 3)
+        self.assertTrue(data.get_prop("complete"))
+        self.assertEqual(data.get_prop("status"), "error")
+        self.assertEqual(data.get_prop("rf_status"), "unconfirmed")
+
+    def test_invalid_settings_open_nothing(self):
+        for settings in [
+            {"start_Hz": 0},
+            {"stop_Hz": 5e9},
+            {"power_dBm": np.nan},
+            {"points": 1},
+            {"points": 3.5},
+            {"settling_ms": np.inf},
+            {"prologix_ip": None},
+            {"gpib_address": 31},
+            {"prologix_port": 0},
+            {"stop_Hz": 5e9 + 1},
+        ]:
+            with (
+                self.subTest(settings=settings),
+                self.assertRaises(ValueError),
+            ):
+                self.make_worker(**settings)
+        self.assertFalse(self.events)
+
+
+if __name__ == "__main__":
+    unittest.main()

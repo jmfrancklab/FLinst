@@ -19,6 +19,9 @@ dependencies = [
     "PyYAML",
 ]
 
+[project.optional-dependencies]
+mwreflect = ["hidapi>=0.14"]
+
 [tool.setuptools.package-data]
 SpinCore_pp = ["config_params.yaml"]
 

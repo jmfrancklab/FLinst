@@ -1,0 +1,731 @@
+import importlib.util
+import pathlib
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import numpy as np
+import h5py
+from pyspecdata import nddata, nddata_hdf5
+import PySide6.QtWidgets as qt6w
+from PySide6.QtTest import QTest
+import test_microwave_reflection_worker as worker_tests
+
+# {{{ Use the real Qt worker with the existing controlled instrument fixtures.
+path = (
+    pathlib.Path(__file__).resolve().parents[1]
+    / "Instruments/microwave_reflection_gui.py"
+)
+spec = importlib.util.spec_from_file_location("reflection_gui", path)
+gui = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gui)
+# Keep a QApplication alive even when the QCoreApplication tests run first.
+app = qt6w.QApplication.instance() or qt6w.QApplication([])
+# }}}
+
+
+class TestReflectionGUI(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="mwreflect-test-")
+        self.addCleanup(self.directory.cleanup)
+        gui.qt6c.QSettings.setPath(
+            gui.qt6c.QSettings.IniFormat,
+            gui.qt6c.QSettings.UserScope,
+            self.directory.name,
+        )
+        self.bench = worker_tests.TestReflectionWorker()
+        self.bench.setUp()
+        self.addCleanup(self.bench.doCleanups)
+        for patcher in [
+            mock.patch.dict(
+                sys.modules,
+                {"microwave_reflection_worker": worker_tests.module},
+            ),
+            mock.patch.object(gui, "PROLOGIX_IP", "test.invalid"),
+            mock.patch.object(gui, "GIGATRONICS_ADDRESS", 13),
+            mock.patch.object(qt6w.QMessageBox, "warning"),
+        ]:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.gate = threading.Event()
+        with mock.patch(
+            "socket.socket", side_effect=AssertionError("Network")
+        ):
+            self.window = gui.ReflectionWindow()
+            self.window.show()
+            app.processEvents()
+
+    def tearDown(self):
+        self.gate.set()
+        self.window.on_stop()
+        if self.window.worker is not None:
+            self.window.worker.stop()
+            self.assertTrue(self.window.worker.wait(5000))
+        app.processEvents()
+        self.window.close()
+        app.processEvents()
+
+    def wait_until(self, predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            QTest.qWait(5)
+        self.assertTrue(predicate())
+
+    def enter_settings(self):
+        self.window.textbox1.setText("5")
+        self.window.textbox2.setText("7")
+        self.window.textbox_power.setText("-10")
+        self.window.spinbox_points.setValue(3)
+
+    def pause_second_read(self, event):
+        if event == ("read", "TR2") and self.bench.events.count(event) == 2:
+            if not self.gate.wait(3):
+                raise TimeoutError("Test did not release the meter")
+
+    def test_startup_is_idle_and_connection_fields_are_not_editable(self):
+        self.assertFalse(self.bench.events)
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.assertFalse(self.window.stop_button.isEnabled())
+        self.assertEqual(len(self.window.findChildren(qt6w.QLineEdit)), 5)
+        # Three sweep fields and the two spinbox editors; no connection entry.
+        self.assertEqual(self.window.spinbox_points.value(), 101)
+        self.assertEqual(self.window.spinbox_settling.value(), 10)
+        self.assertEqual(self.window.axes.get_xlabel(), "Frequency / GHz")
+        self.assertEqual(
+            self.window.axes.get_ylabel(), "Reflected power / dBm"
+        )
+        self.assertEqual(self.window.axes.xaxis.label.get_color(), "white")
+
+    def test_explicit_range_power_and_code_configuration_are_required(self):
+        self.window.textbox1.setText("5")
+        self.window.textbox2.setText("7")
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.window.textbox_power.setText("-10")
+        self.assertTrue(self.window.draw_button.isEnabled())
+        self.assertTrue(self.window.repeat_button.isEnabled())
+        self.window.textbox2.setText("5")
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.enter_settings()
+        with mock.patch.object(gui, "PROLOGIX_IP", None):
+            self.window.update_controls()
+            self.assertFalse(self.window.draw_button.isEnabled())
+        self.assertFalse(self.bench.events)
+
+    def test_single_sweep_plots_progress_and_marks_measured_minimum(self):
+        self.enter_settings()
+        self.bench.hook = self.pause_second_read
+        self.window.draw_button.click()
+        first_worker = self.window.worker
+        self.window.on_recapture()
+        self.assertIs(self.window.worker, first_worker)
+        self.assertFalse(self.window.textbox1.isEnabled())
+        self.assertFalse(self.window.mpl_toolbar.isEnabled())
+        self.assertFalse(self.window.canvas.isEnabled())
+        self.wait_until(lambda: self.window.progress_bar.value() == 1)
+        np.testing.assert_array_equal(
+            self.window.trace_line.get_ydata(), [-10]
+        )
+        self.assertEqual(self.window.minimum_text.get_text(), "")
+        self.assertTrue(self.window.stop_button.isEnabled())
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        np.testing.assert_array_equal(
+            self.window.trace_line.get_xdata(), [5, 6, 7]
+        )
+        np.testing.assert_array_equal(
+            self.window.trace_line.get_ydata(), [-10, -30, -12]
+        )
+        self.assertIn(
+            "6 GHz, -30.000 dBm", self.window.minimum_text.get_text()
+        )
+        self.assertIn(
+            "Complete: 3 points. RF off.", self.window.status_text.text()
+        )
+        self.assertTrue(self.window.draw_button.isEnabled())
+        self.assertTrue(self.window.textbox1.isEnabled())
+        self.assertTrue(self.window.canvas.isEnabled())
+        self.assertFalse(self.window.stop_button.isEnabled())
+        for button in [
+            self.window.save_data_button,
+            self.window.save_plot_button,
+        ]:
+            self.assertTrue(button.isEnabled())
+        save_action = next(
+            action
+            for action in self.window.mpl_toolbar.actions()
+            if action.text() == "Save"
+        )
+        self.assertTrue(save_action.isEnabled())
+
+    def test_endpoint_minimum_does_not_claim_a_resolved_resonance(self):
+        self.enter_settings()
+        self.bench.powers = iter(["-40", "-20", "-10"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertIn(
+            "endpoint; resonance unresolved",
+            self.window.minimum_text.get_text(),
+        )
+
+    def test_stop_retains_partial_trace_and_keeps_event_loop_responsive(self):
+        self.enter_settings()
+        self.bench.hook = self.pause_second_read
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.progress_bar.value() == 1)
+        self.window.stop_button.click()
+        self.window.resize(1100, 700)
+        self.window.grid_cb.setChecked(True)
+        app.processEvents()
+        self.assertFalse(self.window.stop_button.isEnabled())
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertEqual(self.window.data.get_prop("status"), "cancelled")
+        self.assertEqual(len(self.window.data.data), 2)
+        self.assertIn("incomplete", self.window.status_text.text())
+        self.assertEqual(self.window.minimum_text.get_text(), "")
+        self.assertEqual(self.window.data.get_prop("rf_status"), "off")
+
+    def test_failure_retains_data_and_a_new_capture_reconnects(self):
+        self.enter_settings()
+        self.bench.powers = iter(["-10", "bad"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertEqual(len(self.window.data.data), 1)
+        self.assertEqual(self.window.data.get_prop("status"), "error")
+        qt6w.QMessageBox.warning.assert_called_once()
+        self.assertTrue(self.window.draw_button.isEnabled())
+        self.bench.powers = iter(["-11", "-35", "-13"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertEqual(self.window.data.get_prop("status"), "complete")
+        self.assertEqual(self.bench.events.count(("source.open",)), 2)
+        first_close = self.bench.events.index(("tcp.close",))
+        self.assertEqual(self.bench.events[first_close + 1], ("source.open",))
+
+    def test_close_waits_for_cleanup_without_blocking(self):
+        self.enter_settings()
+        self.bench.hook = self.pause_second_read
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.progress_bar.value() == 1)
+        self.window.close()
+        self.assertTrue(self.window.isVisible())
+        self.assertTrue(self.window.closing)
+        app.processEvents()
+        self.gate.set()
+        self.wait_until(lambda: not self.window.isVisible())
+        self.assertIsNone(self.window.worker)
+        self.assertEqual(
+            self.bench.events[-3:],
+            [("source.close",), ("meter.close",), ("tcp.close",)],
+        )
+
+    def test_shutdown_failure_cancels_close_and_reports_unconfirmed_rf(self):
+        self.enter_settings()
+        self.bench.failures[("source.close",)] = OSError("RF unconfirmed")
+        self.bench.hook = self.pause_second_read
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.progress_bar.value() == 1)
+        self.window.close()
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertTrue(self.window.isVisible())
+        self.assertFalse(self.window.closing)
+        self.assertIn("RF unconfirmed", self.window.status_text.text())
+        self.assertNotIn("RF off.", self.window.status_text.text())
+        qt6w.QMessageBox.warning.assert_called_once()
+
+    def test_invalid_grid_does_not_start_or_discard_previous_data(self):
+        self.enter_settings()
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        previous = self.window.data
+        self.window.textbox2.setText("5.000000001")
+        self.window.draw_button.click()
+        self.assertIsNone(self.window.worker)
+        self.assertIs(self.window.data, previous)
+        self.assertIn("at least 1 Hz", self.window.status_text.text())
+
+    def repeat_powers(self, event):
+        if event == ("source.open",):
+            number = self.bench.events.count(event)
+            self.bench.powers = iter(
+                [str(-10 - number), str(-30 - number), str(-12 - number)]
+            )
+
+    def test_repeat_runs_sequentially_and_retains_six_fading_traces(self):
+        self.enter_settings()
+        self.bench.hook = self.repeat_powers
+
+        def stop_after_seven(count):
+            if count == 3 and self.bench.events.count(("source.open",)) == 7:
+                self.window.on_stop()
+
+        self.window.progress_bar.valueChanged.connect(stop_after_seven)
+        self.window.repeat_button.click()
+        self.assertFalse(self.window.repeat_button.isEnabled())
+        self.wait_until(
+            lambda: self.window.worker is None and not self.window.repeating
+        )
+        self.assertFalse(self.window.repeating)
+        self.assertEqual(self.bench.events.count(("source.open",)), 7)
+        self.assertEqual(len(self.window.traces), 6)
+        for number, data in enumerate(self.window.traces, start=2):
+            np.testing.assert_array_equal(
+                data.data, [-10 - number, -30 - number, -12 - number]
+            )
+            self.assertEqual(data.get_prop("status"), "complete")
+        for index, event in enumerate(self.bench.events):
+            if event == ("source.open",) and index:
+                self.assertEqual(self.bench.events[index - 1], ("tcp.close",))
+        alphas = [line.get_alpha() for line in self.window.trace_lines]
+        self.assertEqual(alphas, sorted(alphas))
+        self.assertEqual(alphas[-1], 1)
+        self.assertLess(alphas[0], alphas[-2])
+        self.assertIn("-37.000 dBm", self.window.minimum_text.get_text())
+        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 1)
+        self.assertEqual(
+            self.window.last_elapsed,
+            self.window.traces[-1].get_prop("elapsed_s"),
+        )
+        self.assertIn("Last sweep:", self.window.elapsed_text.text())
+        self.assertFalse(self.window.elapsed_timer.isActive())
+        self.assertFalse(self.window.repeat_timer.isActive())
+
+    def test_history_keeps_each_grid_and_the_latest_complete_minimum(self):
+        self.enter_settings()
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        first = self.window.data
+        self.window.textbox1.setText("7")
+        self.window.textbox2.setText("9")
+        self.window.spinbox_points.setValue(2)
+        self.bench.powers = iter(["-15", "-25"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertIs(self.window.traces[0], first)
+        np.testing.assert_array_equal(
+            self.window.trace_lines[-2].get_xdata(), [5, 6, 7]
+        )
+        np.testing.assert_array_equal(
+            self.window.trace_lines[-1].get_xdata(), [7, 9]
+        )
+        np.testing.assert_array_equal(self.window.axes.get_xlim(), [5, 9])
+        self.assertIn(
+            "9 GHz, -25.000 dBm", self.window.minimum_text.get_text()
+        )
+        self.assertIn("endpoint", self.window.minimum_text.get_text())
+
+        self.window.spinbox_points.setValue(3)
+        self.bench.powers = iter(["-50", "bad"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertEqual(len(self.window.traces), 3)
+        self.assertEqual(self.window.traces[-1].get_prop("status"), "error")
+        self.assertEqual(self.window.trace_line.get_linestyle(), "--")
+        self.assertIn(
+            "9 GHz, -25.000 dBm", self.window.minimum_text.get_text()
+        )
+
+    def test_stop_between_repeat_sweeps_cancels_pending_restart(self):
+        self.enter_settings()
+        self.bench.hook = self.repeat_powers
+        self.window.repeat_button.click()
+        # This slot runs after the GUI finished slot has scheduled the timer.
+        self.window.worker.finished.connect(self.window.on_stop)
+        self.wait_until(lambda: self.window.worker is None)
+        QTest.qWait(50)
+        self.assertFalse(self.window.repeating)
+        self.assertFalse(self.window.repeat_timer.isActive())
+        self.assertEqual(self.bench.events.count(("source.open",)), 1)
+        self.assertTrue(self.window.draw_button.isEnabled())
+
+    def test_partial_repeat_keeps_the_previous_complete_minimum(self):
+        self.enter_settings()
+        self.bench.hook = self.repeat_powers
+
+        def pause_next_sweep(event):
+            self.repeat_powers(event)
+            if (
+                event == ("read", "TR2")
+                and self.bench.events.count(event) == 5
+            ):
+                if not self.gate.wait(3):
+                    raise TimeoutError("Test did not release the meter")
+
+        self.bench.hook = pause_next_sweep
+        self.window.repeat_button.click()
+        self.wait_until(
+            lambda: len(self.window.traces) == 2
+            and self.window.progress_bar.value() == 1
+        )
+        self.assertEqual(
+            self.window.traces[-1].get_prop("status"), "in_progress"
+        )
+        self.assertIn("-31.000 dBm", self.window.minimum_text.get_text())
+        self.assertIn("Last:", self.window.elapsed_text.text())
+        self.window.stop_button.click()
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertEqual(
+            self.window.traces[-1].get_prop("status"), "cancelled"
+        )
+        self.assertEqual(len(self.window.traces[-1].data), 2)
+        self.assertIn("-31.000 dBm", self.window.minimum_text.get_text())
+        self.assertEqual(self.window.trace_line.get_linestyle(), "--")
+
+    def test_close_between_repeat_sweeps_cancels_pending_restart(self):
+        self.enter_settings()
+        self.bench.hook = self.repeat_powers
+        self.window.repeat_button.click()
+        self.window.worker.finished.connect(self.window.close)
+        self.wait_until(lambda: not self.window.isVisible())
+        QTest.qWait(50)
+        self.assertFalse(self.window.repeat_timer.isActive())
+        self.assertEqual(self.bench.events.count(("source.open",)), 1)
+
+    def test_stop_while_connecting_updates_elapsed_time_without_rf(self):
+        self.enter_settings()
+
+        def hold_connection(event):
+            if event == ("source.open",):
+                if not self.gate.wait(3):
+                    raise TimeoutError("Test did not release source open")
+
+        self.bench.hook = hold_connection
+        self.window.repeat_button.click()
+        QTest.qWait(150)
+        self.assertNotEqual(self.window.elapsed_text.text(), "Sweep: 0.0 s")
+        self.assertIn("Sweep:", self.window.elapsed_text.text())
+        self.window.stop_button.click()
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertEqual(self.window.data.get_prop("status"), "cancelled")
+        self.assertFalse(self.window.traces)
+        self.assertNotIn(("rf", True), self.bench.events)
+        self.assertFalse(self.window.repeating)
+
+    def test_stop_during_cleanup_prevents_repeat(self):
+        self.enter_settings()
+
+        def hold_cleanup(event):
+            if event == ("source.close",):
+                if not self.gate.wait(3):
+                    raise TimeoutError("Test did not release source cleanup")
+
+        self.bench.hook = hold_cleanup
+        self.window.repeat_button.click()
+        self.wait_until(lambda: self.window.progress_bar.value() == 3)
+        self.window.stop_button.click()
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        QTest.qWait(50)
+        self.assertEqual(self.bench.events.count(("source.open",)), 1)
+        self.assertEqual(self.window.data.get_prop("status"), "complete")
+
+    def test_repeat_errors_never_restart_automatically(self):
+        self.enter_settings()
+        for failure in ["reading", "cleanup"]:
+            with self.subTest(failure=failure):
+                self.bench.events.clear()
+                self.bench.powers = iter(
+                    ["-10", "bad"]
+                    if failure == "reading"
+                    else ["-10", "-30", "-12"]
+                )
+                if failure == "cleanup":
+                    self.bench.failures[("source.close",)] = OSError(
+                        "RF unconfirmed"
+                    )
+                self.window.repeat_button.click()
+                self.wait_until(lambda: self.window.worker is None)
+                QTest.qWait(50)
+                self.assertFalse(self.window.repeating)
+                self.assertFalse(self.window.repeat_timer.isActive())
+                self.assertEqual(self.bench.events.count(("source.open",)), 1)
+                self.assertEqual(self.window.data.get_prop("status"), "error")
+
+    def test_invalid_repeat_settings_open_nothing_and_leave_idle(self):
+        self.enter_settings()
+        self.window.textbox2.setText("5.000000001")
+        self.window.repeat_button.click()
+        self.assertIsNone(self.window.worker)
+        self.assertFalse(self.window.repeating)
+        self.assertFalse(self.window.elapsed_timer.isActive())
+        self.assertFalse(self.bench.events)
+        self.assertTrue(self.window.repeat_button.isEnabled())
+
+    def test_hdf5_roundtrip_preserves_all_traces_units_and_metadata(self):
+        self.enter_settings()
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.window.textbox1.setText("6")
+        self.window.textbox2.setText("8")
+        self.window.spinbox_points.setValue(2)
+        self.bench.powers = iter(["-7", "-20"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.window.spinbox_points.setValue(3)
+        self.bench.powers = iter(["-8", "bad"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        destination = pathlib.Path(self.directory.name) / "reflection.h5"
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getSaveFileName",
+            return_value=(str(destination), ""),
+        ):
+            self.window.save_data_button.click()
+        with h5py.File(destination, "r") as saved:
+            self.assertEqual(
+                list(saved), ["sweep_001", "sweep_002", "sweep_003"]
+            )
+        for index, original in enumerate(self.window.traces, start=1):
+            loaded = nddata_hdf5(
+                f"reflection.h5/sweep_{index:03d}",
+                directory=self.directory.name,
+            )
+            np.testing.assert_array_equal(loaded.data, original.data)
+            np.testing.assert_array_equal(
+                loaded.getaxis("frequency"), original.getaxis("frequency")
+            )
+            self.assertEqual(loaded.get_units("frequency"), "Hz")
+            self.assertEqual(loaded.get_units(), "dBm")
+            for key in original.get_prop():
+                if key != "name":
+                    self.assertEqual(
+                        loaded.get_prop(key), original.get_prop(key)
+                    )
+            self.assertEqual(original.name(), "reflection")
+        self.assertFalse(loaded.get_prop("complete"))
+        self.assertEqual(loaded.get_prop("status"), "error")
+
+    def test_cancelled_dialogs_and_declined_replacements_change_nothing(self):
+        self.enter_settings()
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        for kind, suffix in [("data", ".h5"), ("plot", ".png")]:
+            destination = pathlib.Path(self.directory.name) / (
+                "existing" + suffix
+            )
+            destination.write_bytes(b"original file")
+            keys = self.window.settings.allKeys()
+            with (
+                mock.patch.object(
+                    qt6w.QFileDialog, "getSaveFileName", return_value=("", "")
+                ),
+                mock.patch.object(qt6w.QMessageBox, "question") as question,
+            ):
+                self.window.save_file(kind)
+                question.assert_not_called()
+            with (
+                mock.patch.object(
+                    qt6w.QFileDialog,
+                    "getSaveFileName",
+                    return_value=(str(destination.with_suffix("")), ""),
+                ),
+                mock.patch.object(
+                    qt6w.QMessageBox,
+                    "question",
+                    return_value=qt6w.QMessageBox.No,
+                ) as question,
+            ):
+                self.window.save_file(kind)
+                question.assert_called_once()
+                self.assertIn(str(destination), question.call_args.args[2])
+            self.assertEqual(destination.read_bytes(), b"original file")
+            self.assertEqual(self.window.settings.allKeys(), keys)
+
+    def test_confirmed_replacement_and_failed_export_preserve_the_destination(
+        self,
+    ):
+        self.enter_settings()
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        destination = pathlib.Path(self.directory.name) / "existing.hdf5"
+        destination.write_bytes(b"old file")
+        with (
+            mock.patch.object(
+                qt6w.QFileDialog,
+                "getSaveFileName",
+                return_value=(str(destination), ""),
+            ),
+            mock.patch.object(
+                qt6w.QMessageBox, "question", return_value=qt6w.QMessageBox.Yes
+            ),
+        ):
+            self.window.save_file("data")
+            with h5py.File(destination, "r") as saved:
+                self.assertEqual(list(saved), ["sweep_001"])
+            original_bytes = destination.read_bytes()
+            with mock.patch.object(
+                nddata, "hdf5_write", side_effect=OSError("disk full")
+            ):
+                self.window.save_file("data")
+            self.assertEqual(destination.read_bytes(), original_bytes)
+            self.assertFalse(list(destination.parent.glob(".mwreflect-*")))
+            self.assertIn(
+                "disk full", qt6w.QMessageBox.warning.call_args.args[2]
+            )
+
+    def test_png_export_keeps_the_displayed_view_and_dark_background(self):
+        self.enter_settings()
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.window.axes.set_xlim(5.4, 6.4)
+        destination = pathlib.Path(self.directory.name) / "view"
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getSaveFileName",
+            return_value=(str(destination), ""),
+        ):
+            self.window.plot_save_action.trigger()
+        png = gui.qt6g.QImage(str(destination.with_suffix(".png")))
+        self.assertFalse(png.isNull())
+        self.assertEqual(png.pixelColor(0, 0).name(), "#202020")
+        self.assertEqual(png.pixelColor(0, 0).alpha(), 255)
+        self.assertEqual(
+            (png.width(), png.height()), self.window.canvas.get_width_height()
+        )
+        np.testing.assert_array_equal(self.window.axes.get_xlim(), [5.4, 6.4])
+        original = destination.with_suffix(".png").read_bytes()
+        with (
+            mock.patch.object(
+                qt6w.QFileDialog,
+                "getSaveFileName",
+                return_value=(str(destination), ""),
+            ),
+            mock.patch.object(
+                qt6w.QMessageBox, "question", return_value=qt6w.QMessageBox.Yes
+            ),
+            mock.patch.object(
+                self.window.fig, "savefig", side_effect=OSError("PNG failure")
+            ),
+        ):
+            self.window.save_plot_button.click()
+        self.assertEqual(
+            destination.with_suffix(".png").read_bytes(), original
+        )
+
+    def test_saving_is_disabled_during_acquisition_and_between_repeats(self):
+        self.enter_settings()
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.bench.events.clear()
+        self.bench.powers = iter(["-10", "-20", "-30"])
+        self.bench.hook = self.pause_second_read
+        self.window.repeat_button.click()
+        self.wait_until(lambda: self.window.progress_bar.value() == 1)
+        with mock.patch.object(qt6w.QFileDialog, "getSaveFileName") as dialog:
+            for kind in ["data", "plot"]:
+                self.window.save_file(kind)
+            dialog.assert_not_called()
+        self.assertFalse(self.window.save_data_button.isEnabled())
+        self.assertFalse(self.window.save_plot_button.isEnabled())
+        self.assertFalse(self.window.plot_save_action.isEnabled())
+        self.window.on_stop()
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        self.window.repeating = True
+        self.window.update_controls()
+        with mock.patch.object(qt6w.QFileDialog, "getSaveFileName") as dialog:
+            self.window.save_file("data")
+            self.window.save_file("plot")
+            dialog.assert_not_called()
+        self.assertFalse(self.window.save_data_button.isEnabled())
+        self.window.on_stop()
+        destination = pathlib.Path(self.directory.name) / "stopped.h5"
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getSaveFileName",
+            return_value=(str(destination), ""),
+        ):
+            self.window.save_file("data")
+        loaded = nddata_hdf5(
+            "stopped.h5/sweep_002", directory=self.directory.name
+        )
+        self.assertEqual(loaded.get_prop("status"), "cancelled")
+        self.assertFalse(loaded.get_prop("complete"))
+        np.testing.assert_array_equal(loaded.data, self.window.traces[-1].data)
+
+    def test_settings_restore_sweep_only_without_connecting(self):
+        self.enter_settings()
+        self.window.spinbox_points.setValue(201)
+        self.window.spinbox_settling.setValue(25.5)
+        self.window.grid_cb.setChecked(True)
+        self.window.close()
+        self.assertEqual(
+            set(self.window.settings.allKeys()),
+            {
+                "start_GHz",
+                "stop_GHz",
+                "power_dBm",
+                "points",
+                "settling_ms",
+                "show_grid",
+            },
+        )
+        self.assertEqual(self.window.settings.applicationName(), "MWreflect")
+        self.assertNotIn("active.ini", self.window.settings.fileName())
+        self.window.settings.setValue("prologix_ip", "ignored.invalid")
+        self.window.settings.setValue("gpib_address", 30)
+        self.window.settings.sync()
+        with mock.patch(
+            "socket.socket", side_effect=AssertionError("Network I/O")
+        ):
+            self.window = gui.ReflectionWindow()
+            self.window.show()
+            app.processEvents()
+        self.assertEqual(self.window.textbox1.text(), "5")
+        self.assertEqual(self.window.textbox2.text(), "7")
+        self.assertEqual(self.window.textbox_power.text(), "-10")
+        self.assertEqual(self.window.spinbox_points.value(), 201)
+        self.assertEqual(self.window.spinbox_settling.value(), 25.5)
+        self.assertTrue(self.window.grid_cb.isChecked())
+        self.assertFalse(self.bench.events)
+        self.assertFalse(self.window.repeating)
+        self.assertFalse(self.window.traces)
+        self.assertIsNone(self.window.worker)
+        labels = [
+            label.text() for label in self.window.findChildren(qt6w.QLabel)
+        ]
+        self.assertIn("test.invalid", labels)
+        self.assertNotIn("ignored.invalid", labels)
+
+    def test_malformed_preferences_restore_safe_defaults(self):
+        self.window.close()
+        for key, value in {
+            "start_GHz": "bad",
+            "stop_GHz": "inf",
+            "power_dBm": "nan",
+            "points": -3,
+            "settling_ms": "nan",
+        }.items():
+            self.window.settings.setValue(key, value)
+        self.window.settings.sync()
+        self.window = gui.ReflectionWindow()
+        self.assertEqual(self.window.textbox1.text(), "")
+        self.assertEqual(self.window.textbox2.text(), "")
+        self.assertEqual(self.window.textbox_power.text(), "")
+        self.assertEqual(self.window.spinbox_points.value(), 101)
+        self.assertEqual(self.window.spinbox_settling.value(), 10)
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.assertFalse(self.bench.events)
+
+    def test_settings_write_failure_is_reported(self):
+        with mock.patch.object(
+            self.window.settings,
+            "status",
+            return_value=gui.qt6c.QSettings.AccessError,
+        ):
+            self.window.close()
+        self.assertEqual(
+            qt6w.QMessageBox.warning.call_args.args[1], "Settings not saved"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

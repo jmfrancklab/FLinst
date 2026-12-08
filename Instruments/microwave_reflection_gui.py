@@ -1,0 +1,640 @@
+"""Standalone reflection GUI, based on microwave_tuning_gui.
+
+The MWtune layout originated with Eli Bendersky and Ondrej Holesovsky
+under a public-domain license.
+"""
+
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import PySide6.QtCore as qt6c
+import PySide6.QtWidgets as qt6w
+import PySide6.QtGui as qt6g
+import matplotlib.backends.backend_qtagg as mqt6ag
+from matplotlib.figure import Figure
+from matplotlib.ticker import AutoLocator
+
+# {{{ Set instrument connection details here, not in the GUI.
+SOURCE_SERIAL = None
+PROLOGIX_IP = None
+PROLOGIX_PORT = 1234
+GIGATRONICS_ADDRESS = None
+# }}}
+
+
+class ReflectionWindow(qt6w.QMainWindow):
+    def __init__(self, parent=None):
+        qt6w.QMainWindow.__init__(self, parent)
+        self.setWindowTitle("MWreflect — resonator reflection")
+        self.setGeometry(20, 20, 1500, 800)
+        self.worker = None
+        self.data = None
+        self.traces = []
+        self.repeating = False
+        self.closing = False
+        self.acquisition_error = ""
+        self.repeat_timer = qt6c.QTimer(self)
+        self.repeat_timer.setSingleShot(True)
+        self.repeat_timer.timeout.connect(self.start_sweep)
+        self.sweep_clock = qt6c.QElapsedTimer()
+        self.last_elapsed = None
+        self.elapsed_timer = qt6c.QTimer(self)
+        self.elapsed_timer.setInterval(100)
+        self.elapsed_timer.timeout.connect(self.update_elapsed)
+
+        # {{{ Keep text readable on the dark background on every platform.
+        palette = self.palette()
+        for role in [
+            qt6g.QPalette.Window,
+            qt6g.QPalette.Base,
+            qt6g.QPalette.Button,
+            qt6g.QPalette.ToolTipBase,
+        ]:
+            palette.setColor(role, qt6g.QColor("#202020"))
+        for role in [
+            qt6g.QPalette.WindowText,
+            qt6g.QPalette.Text,
+            qt6g.QPalette.ButtonText,
+            qt6g.QPalette.ToolTipText,
+            qt6g.QPalette.PlaceholderText,
+        ]:
+            palette.setColor(role, qt6g.QColor("white"))
+        self.setPalette(palette)
+        self.setAutoFillBackground(True)
+        # }}}
+
+        self.create_menu()
+        self.create_main_frame()
+        self.create_status_bar()
+        # {{{ Restore only this application's sweep and display preferences.
+        self.settings = qt6c.QSettings(
+            qt6c.QSettings.IniFormat,
+            qt6c.QSettings.UserScope,
+            "FLInst",
+            "MWreflect",
+        )
+        self.settings.setFallbacksEnabled(False)
+        for key, widget in [
+            ("start_GHz", self.textbox1),
+            ("stop_GHz", self.textbox2),
+            ("power_dBm", self.textbox_power),
+        ]:
+            widget.setText(str(self.settings.value(key, "")))
+            if not widget.hasAcceptableInput():
+                widget.clear()
+        for key, widget, cast, default in [
+            ("points", self.spinbox_points, int, 101),
+            ("settling_ms", self.spinbox_settling, float, 10.0),
+        ]:
+            try:
+                value = cast(self.settings.value(key, default))
+                if not widget.minimum() <= value <= widget.maximum():
+                    value = default
+            except (TypeError, ValueError, OverflowError):
+                value = default
+            widget.setValue(value)
+        self.grid_cb.setChecked(
+            self.settings.value("show_grid", False) in [True, "true"]
+        )
+        # }}}
+        self.regen_plots()
+        self.update_controls()
+        self.textbox1.setFocus()
+
+    def on_textchange(self):
+        self.update_controls()
+        # Only change the displayed limits when both entries are valid.
+        if not all(
+            w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
+        ):
+            return
+        lower = float(self.textbox1.text())
+        upper = float(self.textbox2.text())
+        if lower >= upper:
+            self.status_text.setText(
+                "Start frequency must be less than stop frequency."
+            )
+            return
+        if not self.traces and self.worker is None:
+            self.axes.set_xlim(lower, upper)
+        self.canvas.draw_idle()
+
+    def update_controls(self):
+        busy = self.worker is not None or self.repeating
+        valid = all(
+            w.hasAcceptableInput()
+            for w in [self.textbox1, self.textbox2, self.textbox_power]
+        )
+        if valid:
+            valid = float(self.textbox1.text()) < float(self.textbox2.text())
+        configured = bool(PROLOGIX_IP) and GIGATRONICS_ADDRESS is not None
+        self.draw_button.setEnabled(valid and configured and not busy)
+        self.repeat_button.setEnabled(valid and configured and not busy)
+        for control in [
+            self.save_data_button,
+            self.save_plot_button,
+            self.plot_save_action,
+        ]:
+            control.setEnabled(bool(self.traces) and not busy)
+        self.stop_button.setEnabled(
+            self.repeating
+            or (self.worker is not None and not self.worker.cancel.is_set())
+        )
+        for w in [
+            self.textbox1,
+            self.textbox2,
+            self.textbox_power,
+            self.spinbox_points,
+            self.spinbox_settling,
+            self.mpl_toolbar,
+            self.canvas,
+        ]:
+            w.setEnabled(not busy)
+
+    def on_recapture(self):
+        if self.worker is not None or not self.draw_button.isEnabled():
+            return
+        self.start_sweep()
+
+    def save_file(self, kind):
+        if self.worker is not None or self.repeating or not self.traces:
+            return
+        title, file_filter, suffixes = {
+            "data": ("Save Data", "HDF5 (*.h5 *.hdf5)", [".h5", ".hdf5"]),
+            "plot": ("Save Plot", "PNG (*.png)", [".png"]),
+        }[kind]
+        filename, _ = qt6w.QFileDialog.getSaveFileName(
+            self,
+            title,
+            "",
+            file_filter,
+            options=qt6w.QFileDialog.DontConfirmOverwrite,
+        )
+        if not filename:
+            return
+        destination = Path(filename)
+        if destination.suffix.lower() not in suffixes:
+            destination = Path(str(destination) + suffixes[0])
+        if destination.exists():
+            answer = qt6w.QMessageBox.question(
+                self,
+                "Replace existing file?",
+                f"Replace {destination}?",
+                qt6w.QMessageBox.Yes | qt6w.QMessageBox.No,
+                qt6w.QMessageBox.No,
+            )
+            if answer != qt6w.QMessageBox.Yes:
+                return
+        try:
+            # {{{ Replace the destination only after the whole export succeeds.
+            with TemporaryDirectory(
+                prefix=".mwreflect-", dir=destination.parent
+            ) as directory:
+                temporary = Path(directory) / destination.name
+                if kind == "data":
+                    for index, data in enumerate(self.traces, start=1):
+                        data.C.name(f"sweep_{index:03d}").hdf5_write(
+                            temporary.name, directory=directory
+                        )
+                else:
+                    self.fig.savefig(
+                        temporary,
+                        format="png",
+                        dpi=self.dpi,
+                        facecolor=self.axes.get_facecolor(),
+                        transparent=False,
+                    )
+                temporary.replace(destination)
+            # }}}
+        except Exception as error:
+            qt6w.QMessageBox.warning(self, title + " failed", str(error))
+            return
+        self.statusBar().showMessage(f"Saved {destination}", 5000)
+
+    def on_repeat(self):
+        if not self.repeat_button.isEnabled():
+            return
+        self.repeating = True
+        self.start_sweep()
+
+    def start_sweep(self):
+        if self.worker is not None or self.closing:
+            return
+        try:
+            # {{{ Support both direct script launch and package imports.
+            if __package__:
+                from .microwave_reflection_worker import ReflectionWorker
+            else:
+                from microwave_reflection_worker import ReflectionWorker
+            # }}}
+            worker = ReflectionWorker(
+                float(self.textbox1.text()) * 1e9,
+                float(self.textbox2.text()) * 1e9,
+                float(self.textbox_power.text()),
+                source_serial=SOURCE_SERIAL,
+                prologix_ip=PROLOGIX_IP,
+                prologix_port=PROLOGIX_PORT,
+                gpib_address=GIGATRONICS_ADDRESS,
+                points=self.spinbox_points.value(),
+                settling_ms=self.spinbox_settling.value(),
+                parent=self,
+            )
+        except Exception as error:
+            self.repeating = False
+            self.update_controls()
+            self.status_text.setText(f"Cannot start sweep: {error}")
+            return
+        self.worker = worker
+        self.data = None
+        self.acquisition_error = ""
+        self.sweep_clock.start()
+        self.elapsed_timer.start()
+        self.update_elapsed()
+        self.progress_bar.setRange(0, self.spinbox_points.value())
+        self.progress_bar.setValue(0)
+        self.axes.set_xlim(
+            float(self.textbox1.text()), float(self.textbox2.text())
+        )
+        self.axes.set_autoscaley_on(True)
+        self.mpl_toolbar.update()
+        self.regen_plots()
+        self.status_text.setText("Connecting instruments; preparing sweep…")
+        worker.progress.connect(self.on_progress)
+        worker.result.connect(self.on_result)
+        worker.failed.connect(self.on_failure)
+        worker.finished.connect(self.on_finished)
+        self.update_controls()
+        worker.start()
+
+    def on_stop(self):
+        self.repeating = False
+        self.repeat_timer.stop()
+        if self.worker is None:
+            self.update_controls()
+            return
+        self.worker.stop()
+        self.status_text.setText(
+            "Stopping — waiting for instrument I/O and RF-off cleanup…"
+        )
+        self.update_controls()
+
+    @qt6c.Slot(object, int)
+    def on_progress(self, data, requested):
+        self.set_trace(data)
+        self.progress_bar.setValue(len(data.data))
+        if not self.worker.cancel.is_set():
+            self.status_text.setText(
+                f"Acquiring: {len(data.data)} / {requested} points"
+            )
+
+    @qt6c.Slot(object)
+    def on_result(self, data):
+        self.set_trace(data)
+
+    def set_trace(self, data):
+        # Keep at most six traces, including the current partial sweep.
+        if data is not None and len(data.data):
+            if self.traces and self.traces[-1] is self.data:
+                self.traces[-1] = data
+            else:
+                self.traces.append(data)
+                self.traces = self.traces[-6:]
+        self.data = data
+        self.regen_plots()
+
+    def update_elapsed(self):
+        if self.worker is not None:
+            message = f"Sweep: {self.sweep_clock.elapsed() / 1000:.1f} s"
+            if self.last_elapsed is not None:
+                message += f" | Last: {self.last_elapsed:.1f} s"
+        elif self.last_elapsed is not None:
+            message = f"Last sweep: {self.last_elapsed:.1f} s"
+        else:
+            message = "Sweep: —"
+        self.elapsed_text.setText(message)
+
+    @qt6c.Slot(str)
+    def on_failure(self, message):
+        self.acquisition_error = message
+
+    @qt6c.Slot()
+    def on_finished(self):
+        # Keep the worker alive and controls locked until cleanup has finished.
+        self.worker.deleteLater()
+        self.worker = None
+        self.elapsed_timer.stop()
+        self.last_elapsed = (
+            self.data.get_prop("elapsed_s")
+            if self.data is not None
+            else self.sweep_clock.elapsed() / 1000
+        )
+        self.update_elapsed()
+        if (
+            self.acquisition_error
+            or self.data is None
+            or self.data.get_prop("status") != "complete"
+        ):
+            self.repeating = False
+        self.update_controls()
+        if self.acquisition_error:
+            self.status_text.setText(
+                "Sweep failed — retained data may be incomplete. "
+                + self.acquisition_error
+            )
+            # A failed shutdown must remain visible, including during close.
+            self.closing = False
+            qt6w.QMessageBox.warning(
+                self, "MWreflect acquisition failed", self.acquisition_error
+            )
+        elif self.data is not None:
+            count = len(self.data.data)
+            if self.data.get_prop("status") == "complete":
+                message = f"Complete: {count} points. RF off."
+            else:
+                message = f"Stopped: {count} points retained (incomplete)."
+                if self.data.get_prop("rf_status") == "off":
+                    message += " RF off."
+            self.status_text.setText(message)
+        if self.closing:
+            self.close()
+        elif self.repeating:
+            # Yield to queued Stop/close events before starting another worker.
+            self.repeat_timer.start(0)
+
+    def closeEvent(self, event):
+        self.repeating = False
+        self.repeat_timer.stop()
+        if self.worker is not None:
+            self.closing = True
+            self.on_stop()
+            event.ignore()
+            return
+        # Connection values remain exclusively in the code constants above.
+        for key, widget in [
+            ("start_GHz", self.textbox1),
+            ("stop_GHz", self.textbox2),
+            ("power_dBm", self.textbox_power),
+        ]:
+            self.settings.setValue(
+                key, widget.text() if widget.hasAcceptableInput() else ""
+            )
+        self.settings.setValue("points", self.spinbox_points.value())
+        self.settings.setValue("settling_ms", self.spinbox_settling.value())
+        self.settings.setValue("show_grid", self.grid_cb.isChecked())
+        self.settings.sync()
+        if self.settings.status() != qt6c.QSettings.NoError:
+            qt6w.QMessageBox.warning(
+                self,
+                "Settings not saved",
+                "Could not write MWreflect preferences.",
+            )
+        event.accept()
+
+    def regen_plots(self):
+        self.axes.set_xlabel("Frequency / GHz", color="white")
+        self.axes.set_ylabel("Reflected power / dBm", color="white")
+        self.axes.grid(self.grid_cb.isChecked())
+        self.minimum_marker.set_data([], [])
+        self.minimum_text.set_text("")
+        for line in self.trace_lines:
+            line.set_data([], [])
+        if self.traces:
+            lower = min(d.getaxis("frequency")[0] for d in self.traces) / 1e9
+            upper = max(d.getaxis("frequency")[-1] for d in self.traces) / 1e9
+            if self.worker is not None:
+                lower = min(lower, self.worker.settings["start_Hz"] / 1e9)
+                upper = max(upper, self.worker.settings["stop_Hz"] / 1e9)
+            if lower < upper:
+                self.axes.set_xlim(lower, upper)
+            for index, data in enumerate(self.traces):
+                line = self.trace_lines[index - len(self.traces)]
+                line.set_data(data.getaxis("frequency") / 1e9, data.data)
+                line.set_alpha(
+                    1
+                    if index == len(self.traces) - 1
+                    else 0.5 * (index + 1) / len(self.traces)
+                )
+                line.set_linestyle(
+                    "--"
+                    if data.get_prop("status") in ["cancelled", "error"]
+                    else "-"
+                )
+            self.axes.yaxis.set_major_locator(AutoLocator())
+            self.axes.relim()
+            self.axes.autoscale_view(scalex=False)
+            for data in reversed(self.traces):
+                if data.get_prop("status") != "complete":
+                    continue
+                frequency = data.getaxis("frequency") / 1e9
+                index = data.data.argmin()
+                power = data.data[index]
+                self.minimum_marker.set_data([frequency[index]], [power])
+                label = (
+                    f"Latest complete minimum: {frequency[index]:.9g} GHz, "
+                    f"{power:.3f} dBm"
+                )
+                if index in [0, len(frequency) - 1]:
+                    label += " (endpoint; resonance unresolved)"
+                self.minimum_text.set_text(label)
+                break
+        else:
+            self.axes.set_yticks([])
+        self.canvas.draw_idle()
+
+    def create_main_frame(self):
+        self.main_frame = qt6w.QWidget()
+        self.dpi = 100
+        self.fig = Figure((5.0, 4.0), dpi=self.dpi, layout="constrained")
+        self.canvas = mqt6ag.FigureCanvasQTAgg(self.fig)
+        self.canvas.setParent(self.main_frame)
+        # {{{ Match MWtune's transparent figure and navigation toolbar.
+        self.fig.set_facecolor("none")
+        self.canvas.setStyleSheet("background-color:transparent;")
+        self.axes = self.fig.add_subplot(111)
+        self.axes.set_facecolor("#202020")
+        self.axes.tick_params(colors="white", grid_color="#606060")
+        for spine in self.axes.spines.values():
+            spine.set_color("white")
+        self.axes.set_xlim(5, 9)
+        self.axes.set_yticks([])  # There are no measured powers yet.
+        self.trace_lines = [
+            self.axes.plot([], [], ".-", color="#70d6ff")[0] for _ in range(6)
+        ]
+        self.trace_line = self.trace_lines[-1]
+        (self.minimum_marker,) = self.axes.plot([], [], "o", color="#ffdd66")
+        self.minimum_text = self.axes.text(
+            0.02,
+            0.98,
+            "",
+            transform=self.axes.transAxes,
+            va="top",
+            color="white",
+        )
+        self.mpl_toolbar = mqt6ag.NavigationToolbar2QT(
+            self.canvas, self.main_frame
+        )
+        for action in self.mpl_toolbar.actions():
+            if action.text() == "Save":
+                self.plot_save_action = action
+                action.triggered.disconnect()
+                action.triggered.connect(lambda: self.save_file("plot"))
+                action.setEnabled(False)
+                action.setToolTip("Save the displayed figure as PNG.")
+        # }}}
+
+        # {{{ Display connection constants without editable controls.
+        connection_box = qt6w.QGroupBox("Connections")
+        connection_form = qt6w.QFormLayout(connection_box)
+        for label, value in [
+            ("Source serial", SOURCE_SERIAL or "Auto (single device)"),
+            ("Prologix IP", PROLOGIX_IP),
+            ("TCP port", PROLOGIX_PORT),
+            ("8541C GPIB address", GIGATRONICS_ADDRESS),
+        ]:
+            connection_form.addRow(
+                label,
+                qt6w.QLabel("Not configured" if value is None else str(value)),
+            )
+        # }}}
+
+        # {{{ First launch requires explicit frequency limits and power.
+        sweep_box = qt6w.QGroupBox("Sweep")
+        sweep_form = qt6w.QFormLayout(sweep_box)
+        self.textbox1 = qt6w.QLineEdit()
+        self.textbox2 = qt6w.QLineEdit()
+        self.textbox_power = qt6w.QLineEdit()
+        for label, w, lower, upper, decimals in [
+            ("Start / GHz", self.textbox1, 5.0, 9.0, 9),
+            ("Stop / GHz", self.textbox2, 5.0, 9.0, 9),
+            ("Source power / dBm", self.textbox_power, -50.0, 20.0, 1),
+        ]:
+            validator = qt6g.QDoubleValidator(lower, upper, decimals, w)
+            validator.setNotation(qt6g.QDoubleValidator.StandardNotation)
+            validator.setLocale(qt6c.QLocale.c())
+            w.setValidator(validator)
+            w.setPlaceholderText("Enter value")
+            sweep_form.addRow(label, w)
+        for w in [self.textbox1, self.textbox2, self.textbox_power]:
+            w.textChanged.connect(self.on_textchange)
+        self.textbox_power.setToolTip(
+            "Enter a source power suitable for the resonator and sensor."
+        )
+        # }}}
+
+        # {{{ Sampling controls and MWtune's grid checkbox.
+        sampling_box = qt6w.QGroupBox("Sampling")
+        sampling_form = qt6w.QFormLayout(sampling_box)
+        self.spinbox_points = qt6w.QSpinBox()
+        self.spinbox_points.setRange(2, 100001)
+        self.spinbox_points.setValue(101)
+        self.spinbox_settling = qt6w.QDoubleSpinBox()
+        self.spinbox_settling.setRange(0, 10000)
+        self.spinbox_settling.setDecimals(1)
+        self.spinbox_settling.setValue(10)
+        self.spinbox_settling.setToolTip(
+            "Additional source settling time before each meter reading."
+        )
+        self.grid_cb = qt6w.QCheckBox("Show &Grid")
+        self.grid_cb.setChecked(False)
+        self.grid_cb.stateChanged.connect(self.regen_plots)
+        sampling_form.addRow("Points", self.spinbox_points)
+        sampling_form.addRow("Settling / ms", self.spinbox_settling)
+        sampling_form.addRow(self.grid_cb)
+        # }}}
+
+        # {{{ Acquisition controls and separate data and plot exports.
+        self.button_vbox = qt6w.QVBoxLayout()
+        self.draw_button = qt6w.QPushButton("&Re-Capture")
+        self.repeat_button = qt6w.QPushButton("Repeat")
+        self.stop_button = qt6w.QPushButton("Stop")
+        self.save_data_button = qt6w.QPushButton("Save Data")
+        self.save_plot_button = qt6w.QPushButton("Save Plot")
+        for w in [
+            self.draw_button,
+            self.repeat_button,
+            self.stop_button,
+            self.save_data_button,
+            self.save_plot_button,
+        ]:
+            w.setEnabled(False)
+            self.button_vbox.addWidget(w)
+        self.draw_button.setToolTip(
+            "Enter frequency limits and power; configure connections in code."
+        )
+        self.draw_button.clicked.connect(self.on_recapture)
+        self.repeat_button.setToolTip("Repeat sweeps until Stop or an error.")
+        self.repeat_button.clicked.connect(self.on_repeat)
+        self.stop_button.setToolTip("Stop after pending instrument I/O.")
+        self.stop_button.clicked.connect(self.on_stop)
+        self.save_data_button.setToolTip("Save all retained traces as HDF5.")
+        self.save_data_button.clicked.connect(lambda: self.save_file("data"))
+        self.save_plot_button.setToolTip("Save the displayed figure as PNG.")
+        self.save_plot_button.clicked.connect(lambda: self.save_file("plot"))
+        # }}}
+
+        # {{{ Keep MWtune's plot, toolbar, and lower row of box layouts.
+        hbox = qt6w.QHBoxLayout()
+        for w in [connection_box, sweep_box, sampling_box]:
+            hbox.addWidget(w)
+        hbox.addLayout(self.button_vbox)
+        vbox = qt6w.QVBoxLayout()
+        vbox.addWidget(self.canvas, 1)
+        vbox.addWidget(self.mpl_toolbar)
+        vbox.addLayout(hbox)
+        self.main_frame.setLayout(vbox)
+        self.setCentralWidget(self.main_frame)
+        # }}}
+
+        tab_order = [
+            self.textbox1,
+            self.textbox2,
+            self.textbox_power,
+            self.spinbox_points,
+            self.spinbox_settling,
+            self.grid_cb,
+            self.draw_button,
+            self.repeat_button,
+            self.stop_button,
+            self.save_data_button,
+            self.save_plot_button,
+        ]
+        for first, second in zip(tab_order[:-1], tab_order[1:]):
+            qt6w.QWidget.setTabOrder(first, second)
+
+    def create_status_bar(self):
+        self.status_text = qt6w.QLabel(
+            "Enter frequency limits and power to acquire."
+            if PROLOGIX_IP and GIGATRONICS_ADDRESS is not None
+            else "Configure Prologix IP and GPIB address in code."
+        )
+        self.status_text.setWordWrap(True)
+        self.statusBar().addWidget(self.status_text, 1)
+        self.elapsed_text = qt6w.QLabel("Sweep: —")
+        self.elapsed_text.setToolTip(
+            "Elapsed time includes connection setup and RF-off cleanup."
+        )
+        self.statusBar().addPermanentWidget(self.elapsed_text)
+        self.progress_bar = qt6w.QProgressBar()
+        self.progress_bar.setRange(0, 101)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%v / %m points")
+        self.progress_bar.setMaximumWidth(200)
+        self.statusBar().addPermanentWidget(self.progress_bar)
+
+    def create_menu(self):
+        self.file_menu = self.menuBar().addMenu("&File")
+        quit_action = qt6g.QAction("&Quit", self)
+        quit_action.setShortcut("Ctrl+Q")
+        quit_action.triggered.connect(self.close)
+        self.file_menu.addAction(quit_action)
+
+
+def main():
+    app = qt6w.QApplication(sys.argv)
+    tunwin = ReflectionWindow()
+    tunwin.show()
+    app.exec()
+
+
+if __name__ == "__main__":
+    main()

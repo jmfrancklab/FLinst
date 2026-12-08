@@ -92,6 +92,7 @@ py.install_sources(files([
     'Instruments/gpib_legacy.py',
     'Instruments/instrument_control.py',
     'Instruments/microwave_tuning_gui.py',
+    'Instruments/minicircuits_ssg.py',
     'Instruments/just_quit.py',
     'Instruments/hall_probe.py',
     'Instruments/field_feedback.py',
