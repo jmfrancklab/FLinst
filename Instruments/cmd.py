@@ -1,14 +1,9 @@
-import Instruments
-import Instruments.instrument_control_server
-import Instruments.just_quit
-import SpinCore_pp
-import Instruments.microwave_tuning_gui
-import Instruments.nmr_signal_gui
-from Instruments.XEPR_eth import xepr
 import sys
 
 
 def set_field(arg):
+    from Instruments.XEPR_eth import xepr
+
     with xepr() as x:
         field = float(arg)
         print("About to set field to %f" % field)
@@ -19,6 +14,18 @@ def set_field(arg):
 
 
 def cmd():
+    # {{{ Launch MWreflect before importing legacy command dependencies.
+    if len(sys.argv) > 1 and sys.argv[1] == "MWreflect":
+        from Instruments.microwave_reflection_gui import main
+
+        return main(*sys.argv[2:])
+    # }}}
+    import Instruments.instrument_control_server
+    import Instruments.just_quit
+    import SpinCore_pp
+    import Instruments.microwave_tuning_gui
+    import Instruments.nmr_signal_gui
+
     cmds = {
         "NMRsignal": Instruments.nmr_signal_gui.main,
         "MWtune": Instruments.microwave_tuning_gui.main,
@@ -30,7 +37,7 @@ def cmd():
     if len(sys.argv) < 2 or sys.argv[1] not in cmds.keys():
         raise ValueError(
             "I don't know what you're talking about, the "
-            "sub-commands are:\n\n\t" + "\n\t".join(cmds.keys())
+            "sub-commands are:\n\n\t" + "\n\t".join([*cmds, "MWreflect"])
         )
     elif len(sys.argv) == 2:
         cmds[sys.argv[1]]()
