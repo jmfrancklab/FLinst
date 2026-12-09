@@ -15,6 +15,11 @@ class prologix_connection(object):
     """
 
     def __init__(self, ip="192.168.0.162", port=1234, timeout=None):
+        # CODEX: explain to me in the conversation why this timeout was
+        #        added.  We have used many many instruments before
+        #        WITHOUT this setting, and furthermore, I remember that
+        #        timeout does NOT play will with grabbing long
+        #        datastreams
         """
         Parameters
         ==============
@@ -142,6 +147,10 @@ class gpib_eth(object):
         try:
             # {{{ Opt in to bounded LF framing for ASCII measurements.
             #     A numeric TCP fragment must not become a power reading.
+            # CODEX: again, this was NOT needed before, and seems very
+            #        instrument-specific!!!  Why do we suddenly need
+            #        this??? it seems FAR more likely that you were
+            #        hacking to deal with a deeper underlying problem!!
             if complete:
                 deadline = time.monotonic() + 5
                 response = bytearray()
@@ -168,6 +177,8 @@ class gpib_eth(object):
                 f" {self.address}"
             )
         finally:
+            # CODEX: related to the above BS.  I will almostly definitely
+            #         not approve this in the PR.
             if complete:
                 self.socket.settimeout(5)
         while (retval[-1] == "\r") or (
@@ -177,6 +188,7 @@ class gpib_eth(object):
         return retval
 
     def readline(self, complete=False):
+        # CODEX: MORE BS!!!
         """Read ASCII data; complete=True requires LF within five seconds."""
         self.setaddr()
         if complete:

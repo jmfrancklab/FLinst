@@ -17,11 +17,8 @@ dependencies = [
     "h5py",
     "pyserial>=3.0",
     "PyYAML",
-]
-
-[project.optional-dependencies]
-mwreflect = [
     "hidapi>=0.14",
+    # CODEX: explain to me in the conversation what hidapi is for??
     "PySide6>=6.5",
     "matplotlib>=3.7",
     "pyspecdata>=0.9.45.14",
