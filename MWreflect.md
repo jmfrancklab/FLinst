@@ -43,7 +43,10 @@ python Instruments/microwave_reflection_gui.py
 ```
 
 Acquisition still requires the installed package and the `mwreflect`
-dependencies. Opening a window never opens instrument connections.
+dependencies. As in MWtune, `main()` opens the USB source in a `with`
+block and passes it to the window. Startup identifies the source and
+confirms RF off; frequency and power are only set for an explicit sweep.
+A connected source is now required to launch. The meter connects on capture.
 
 ## Connections and USB access
 
@@ -62,8 +65,8 @@ USB source; zero or multiple sources cause an error. No source serial
 setting is needed; any old `source_serial` entry is ignored.
 The GPIB address must be 0–30.
 The GUI displays these values but cannot edit them. Settings are read at
-startup; restart after editing, with no reinstall needed. Qt preferences
-never override connections. A missing file or missing IP/address leaves
+startup; restart after editing, with no reinstall needed.
+A missing file or missing IP/address leaves
 acquisition disabled; malformed integer settings cause a startup error.
 Reading this file does not import SpinCore or connect to instruments.
 
@@ -145,18 +148,31 @@ protect against an externally enabled source or a different RF setup.
    path with RF off. MWreflect does not perform calibration or zeroing.
 4. Enter the frequency limits and source power. The editable starting
    defaults are 101 points and 10 ms additional settling. Each frequency
-   is rounded to the source's 1 Hz resolution.
+   is rounded to the source's [1 Hz resolution][source]. **Frequency step /
+   Hz**, beside **Points**, shows mean spacing rounded to whole Hz.
+   Editing either updates
+   the other, preserving both endpoints. Values are clamped to at least
+   1 Hz and 2 points; the 100001-point limit can require a larger minimum
+   step (for example, 40000 Hz across 5–9 GHz). Individual rounded spacings
+   may differ by 1 Hz. Source power is rounded to the nearest 0.1 dBm when
+   editing finishes and before capture; out-of-range power is rejected.
 5. Choose **Re-Capture** for one sweep or **Repeat** for successive sweeps.
    The worker sets frequency, updates sensor frequency correction, waits,
    triggers a fresh full average with `TR2`, and reads the reflected power.
    Settings and saving are disabled while acquiring or repeating.
 6. **Stop** ends repetition and requests cancellation. A pending instrument
    call must finish or time out before cleanup. Closing the window does the
-   same and waits for cleanup. A shutdown failure remains visible; an
-   unconfirmed RF-off result must be checked at the source.
+   same and waits for cleanup. Leaving `main()`'s `with` block disables RF,
+   verifies readback, and releases the existing USB connection. No new
+   connection, frequency/power setting, or configuration write is made on
+   exit. A shutdown error propagates to the terminal; unconfirmed RF off must
+   be checked at the source. This switches RF off, not the unit's power.
 
-Each sweep owns its connections and performs RF-off cleanup before the
-next sweep. Prologix initialization uses the existing controller setup,
+Sweeps use the source supplied by `main()` through its `freq` (Hz), `power`
+(dBm), and `rf` (boolean) properties, and turn RF off after each sweep.
+Each sweep owns its meter/controller connections. A failed USB session is
+closed with a best-effort RF-off command; restart MWreflect to reconnect
+after a USB failure. Prologix initialization uses the existing controller setup,
 including interface clear (`++ifc`); use a dedicated controller during a run.
 The worker selects sensor A, CW/log power, automatic averaging, and disables
 relative power and offsets. It checks the meter's error status and stops
@@ -178,8 +194,8 @@ timeout and requires bench investigation.
 separate nodes `sweep_001`, `sweep_002`, and so on, oldest first. Each node has
 its frequency axis in Hz, reflected power in dBm, settings, instrument
 identification, UTC timestamps, completion status, errors, and RF-off status.
-The empty source serial setting records automatic selection; the actual
-source serial is stored in `source_identification`. The sensor model is a
+The automatically selected source serial is stored in
+`source_identification`. The sensor model is a
 configured value, not a queried sensor identification.
 
 Example readback:
@@ -193,15 +209,14 @@ print(trace.get_prop("status"), trace.get_units())
 
 **Save Plot**, including the toolbar's Save action, exports the displayed
 figure to PNG with its dark background and white labels. Both save dialogs
-can be cancelled; replacing a file requires confirmation. Exports are written
+can be canceled; replacing a file requires confirmation. Exports are written
 to a temporary file before replacement so a failed write preserves the old
 file. Save while idle to keep the trace collection and plot consistent.
 
-Sweep limits, power, point count, settling, and grid preference are restored
-through application-specific Qt settings (`FLInst` / `MWreflect`, INI format).
-They are separate from `active.ini`. Restoring them never starts a sweep or
-enables RF. Trace history is not persisted automatically; save before closing
-or before old traces leave the six-trace history.
+Sweep settings are entered for each launch. MWreflect no longer reads or
+writes Qt preferences, and never writes `active.ini` on exit. Trace history
+is not persisted automatically; save before closing or before old traces
+leave the six-trace history.
 
 **Reset Screen** clears all retained traces and the minimum marker, then
 resets progress and elapsed time. Save Data first if you want to keep these
@@ -217,8 +232,9 @@ disabled during acquisition or repetition, and when there are no traces.
 | Linux | Not run; environment unavailable | Not run |
 
 The macOS wheel built with SpinCore disabled and deliberately invalid C/C++
-compiler paths. Its installed CLI opened and closed with server and SpinCore
-imports blocked and network/USB startup access forbidden. `pip check` passed.
+compiler paths. Before the main-owned source refactor, its installed CLI
+opened and closed with server and SpinCore imports blocked and network/USB
+startup access forbidden. `pip check` passed.
 The verification environment used Python 3.13, PySide6 6.12.1,
 Matplotlib 3.11.2, pyspecdata 0.9.45.19, and HIDAPI 0.16.0.
 All 72 focused tests passed there with controlled instrument substitutes.
@@ -249,14 +265,25 @@ pending.
 The macOS second-capture `trace trap` was reproduced in `hid.enumerate()`
 with the native Cocoa GUI, real USB source, and substitute meter data.
 RF-on and source frequency/power writes were blocked in this diagnostic.
-HIDAPI was first imported inside a short-lived worker. The GUI now imports
-`hid` on its main thread at the first explicit capture request; device I/O
-remains in the worker. Window startup still opens no instruments. This
-follows HIDAPI's [macOS threading requirements][hid-threads].
+HIDAPI was first imported inside a short-lived worker. The initial fix
+imported `hid` on the main thread before capture. The current main-owned
+source initializes HIDAPI on that same thread at startup, following
+HIDAPI's [macOS threading requirements][hid-threads].
 The corrected GUI completed five consecutive 101-point diagnostic cycles
 with real USB identity/RF-off cleanup and substitute readings. The same test
 failed on cycle two before the fix. The regression suite passed 88 tests
 and 103 subtests. Full RF sweeps remain a separate acceptance step.
+
+The MWtune-style lifecycle refactor passed three native macOS launches and
+exits with the source owned by `main()`'s `with` block. Each launch/exit
+confirmed RF off without frequency or power writes. Five consecutive
+worker sweeps reused that USB handle with substitute meter data and RF-on,
+frequency, and power writes blocked; final context cleanup released USB.
+Controlled tests passed 92 tests and 113 subtests, including bidirectional
+point/step updates, 1 Hz clamping, 0.1 dBm rounding, cleanup failures, and
+waiting for an active worker before context exit. Black, configured Flake8,
+and diff whitespace checks passed. Windows/Linux hardware checks remain
+pending, as do actual RF measurements on the revised acquisition path.
 
 For each OS, finish acceptance by recording the instrument serials, versions,
 USB identification and RF-off settings readback, and the verified bench band
@@ -270,3 +297,5 @@ remaining RF measurement acceptance steps are pending on all three platforms.
 [udev]: https://github.com/libusb/hidapi/blob/master/udev/69-hid.rules
 [meter]: https://www.artisantg.com/info/Gigatonics_8540C_Series_Manual.pdf
 [hid-threads]: https://github.com/libusb/hidapi/wiki/Multi%E2%80%90threading-Notes
+
+[source]: https://www.minicircuits.com/pdfs/SSG-5N9G-RC.pdf

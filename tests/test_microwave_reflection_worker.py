@@ -40,6 +40,17 @@ class TestReflectionWorker(unittest.TestCase):
         self.source.set_freq.side_effect = self.set_frequency
         self.source.get_freq.side_effect = lambda: self.frequency
         self.source.set_rf.side_effect = lambda x: self.record("rf", x)
+        for name in ["freq", "power", "rf"]:
+            setattr(
+                type(self.source),
+                name,
+                property(
+                    lambda source, name=name: getattr(source, "get_" + name)(),
+                    lambda source, value, name=name: getattr(
+                        source, "set_" + name
+                    )(value),
+                ),
+            )
         self.source.close.side_effect = lambda: self.record("source.close")
         self.connection = mock.Mock()
         self.connection.socket.sendall.side_effect = lambda x: self.record(
@@ -76,7 +87,7 @@ class TestReflectionWorker(unittest.TestCase):
         if event in self.failures:
             raise self.failures[event]
 
-    def open_source(self, serial):
+    def open_source(self):
         self.record("source.open")
         return self.source
 
@@ -111,7 +122,7 @@ class TestReflectionWorker(unittest.TestCase):
             start_Hz=5e9,
             stop_Hz=7e9,
             power_dBm=-10,
-            source_serial="123",
+            source=self.source,
             prologix_ip="test.invalid",
             gpib_address=13,
             points=3,
@@ -139,6 +150,15 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertTrue(self.worker.wait(5000))
         self.assertEqual(len(self.results), 1)
         return self.results[0]
+
+    def test_rf_shutdown_failure_uses_driver_cleanup(self):
+        self.failures[("rf", False)] = OSError("RF-off unconfirmed")
+        data = self.run_worker()
+        self.assertEqual(data.get_prop("status"), "error")
+        self.assertEqual(data.get_prop("rf_status"), "unconfirmed")
+        self.assertIn("RF-off unconfirmed", self.errors[0])
+        self.source.close.assert_called_once_with()
+        self.assertEqual(self.events[-2:], [("meter.close",), ("tcp.close",)])
 
     def test_order_association_units_metadata_and_thread_ownership(self):
         data = self.run_worker()
@@ -186,7 +206,7 @@ class TestReflectionWorker(unittest.TestCase):
             )
         self.assertEqual(
             self.events[-3:],
-            [("source.close",), ("meter.close",), ("tcp.close",)],
+            [("rf", False), ("meter.close",), ("tcp.close",)],
         )
         self.assertEqual([len(d.data) for d, n in self.progress], [1, 2, 3])
         self.progress[0][0].data[0] = 100
@@ -223,7 +243,7 @@ class TestReflectionWorker(unittest.TestCase):
         self.worker.start()
         self.assertTrue(self.worker.wait(5000))
         self.assertFalse(self.events)
-        self.assertEqual(self.results[0].get_prop("status"), "cancelled")
+        self.assertEqual(self.results[0].get_prop("status"), "canceled")
         self.assertEqual(len(self.results[0].data), 0)
 
     def test_cancel_after_one_point_retains_only_that_point(self):
@@ -236,7 +256,7 @@ class TestReflectionWorker(unittest.TestCase):
         data = self.results[0]
         np.testing.assert_array_equal(data.data, [-10])
         self.assertFalse(data.get_prop("complete"))
-        self.assertEqual(data.get_prop("status"), "cancelled")
+        self.assertEqual(data.get_prop("status"), "canceled")
         self.assertEqual(data.get_prop("rf_status"), "off")
         self.assertNotIn(("frequency", 6e9), self.events)
 
@@ -271,6 +291,7 @@ class TestReflectionWorker(unittest.TestCase):
             "-999.9",
             "1 2",
             "1_0",
+            "١٢",
             "1e999",
             "1e",
             "-10 dBm",
@@ -315,7 +336,7 @@ class TestReflectionWorker(unittest.TestCase):
         )
         data = self.run_worker()
         np.testing.assert_array_equal(data.data, [-10])
-        self.assertEqual(data.get_prop("status"), "cancelled")
+        self.assertEqual(data.get_prop("status"), "canceled")
         self.assertNotIn(("frequency", 6e9), self.events)
 
     def test_measurement_error_rejects_an_otherwise_numeric_reading(self):
@@ -344,7 +365,7 @@ class TestReflectionWorker(unittest.TestCase):
 
     def test_failures_and_cleanup_notes_reach_the_caller(self):
         self.failures[("read", "TR2")] = TimeoutError("meter timeout")
-        self.failures[("source.close",)] = RuntimeError("RF unconfirmed")
+        self.failures[("rf", False)] = RuntimeError("RF unconfirmed")
         self.failures[("meter.close",)] = OSError("meter cleanup")
         data = self.run_worker()
         self.assertEqual(data.get_prop("rf_status"), "unconfirmed")
@@ -356,7 +377,7 @@ class TestReflectionWorker(unittest.TestCase):
     def test_open_failure_closes_previously_opened_instruments(self):
         self.failures[("tcp.open",)] = TimeoutError("controller timeout")
         data = self.run_worker()
-        self.assertEqual(self.events[-1], ("source.close",))
+        self.assertEqual(self.events[-1], ("rf", False))
         self.assertEqual(data.get_prop("rf_status"), "off")
         self.assertNotIn(("rf", True), self.events)
 
@@ -367,7 +388,7 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertIn("USB disconnected", self.errors[0])
 
     def test_source_cleanup_failure_after_all_points_is_still_an_error(self):
-        self.failures[("source.close",)] = RuntimeError("RF unconfirmed")
+        self.failures[("rf", False)] = RuntimeError("RF unconfirmed")
         data = self.run_worker()
         self.assertEqual(len(data.data), 3)
         self.assertTrue(data.get_prop("complete"))

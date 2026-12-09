@@ -6,7 +6,7 @@ under a public-domain license.
 
 import sys
 import configparser
-from importlib import import_module
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import PySide6.QtCore as qt6c
@@ -30,8 +30,20 @@ GIGATRONICS_ADDRESS = config.getint(
 # }}}
 
 
+class SamplingSpinBox(qt6w.QDoubleSpinBox):
+    """Clamp typed out-of-range values instead of Qt's fallback minimum."""
+
+    def fixup(self, text):
+        value, valid = self.locale().toDouble(text)
+        if not valid or not isfinite(value):
+            value = self.value()
+        value = max(self.minimum(), min(self.maximum(), value))
+        return self.textFromValue(value)
+
+
 class ReflectionWindow(qt6w.QMainWindow):
-    def __init__(self, parent=None):
+    def __init__(self, source, parent=None):
+        self.source = source
         qt6w.QMainWindow.__init__(self, parent)
         self.setWindowTitle("MWreflect — resonator reflection")
         self.setGeometry(20, 20, 1500, 800)
@@ -43,7 +55,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.acquisition_error = ""
         self.repeat_timer = qt6c.QTimer(self)
         self.repeat_timer.setSingleShot(True)
-        self.repeat_timer.timeout.connect(self.start_sweep)
+        self.repeat_timer.timeout.connect(self.on_recapture)
         self.sweep_clock = qt6c.QElapsedTimer()
         self.last_elapsed = None
         self.elapsed_timer = qt6c.QTimer(self)
@@ -74,42 +86,12 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.create_menu()
         self.create_main_frame()
         self.create_status_bar()
-        # {{{ Restore only this application's sweep and display preferences.
-        self.settings = qt6c.QSettings(
-            qt6c.QSettings.IniFormat,
-            qt6c.QSettings.UserScope,
-            "FLInst",
-            "MWreflect",
-        )
-        self.settings.setFallbacksEnabled(False)
-        for key, widget in [
-            ("start_GHz", self.textbox1),
-            ("stop_GHz", self.textbox2),
-            ("power_dBm", self.textbox_power),
-        ]:
-            widget.setText(str(self.settings.value(key, "")))
-            if not widget.hasAcceptableInput():
-                widget.clear()
-        for key, widget, cast, default in [
-            ("points", self.spinbox_points, int, 101),
-            ("settling_ms", self.spinbox_settling, float, 10.0),
-        ]:
-            try:
-                value = cast(self.settings.value(key, default))
-                if not widget.minimum() <= value <= widget.maximum():
-                    value = default
-            except (TypeError, ValueError, OverflowError):
-                value = default
-            widget.setValue(value)
-        self.grid_cb.setChecked(
-            self.settings.value("show_grid", False) in [True, "true"]
-        )
-        # }}}
         self.regen_plots()
         self.update_controls()
         self.textbox1.setFocus()
 
     def on_textchange(self):
+        self.on_sampling_edit()
         self.update_controls()
         if (
             self.textbox_power.text()
@@ -134,16 +116,47 @@ class ReflectionWindow(qt6w.QMainWindow):
             return
         if not self.traces and self.worker is None:
             self.axes.set_xlim(lower, upper)
-        self.canvas.draw_idle()
+            self.canvas.draw_idle()
+
+    def on_sampling_edit(self):
+        if not all(
+            w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
+        ):
+            return
+        span = round(float(self.textbox2.text()) * 1e9) - round(
+            float(self.textbox1.text()) * 1e9
+        )
+        if span < 1:
+            return
+        # {{{ Preserve both endpoints and show the achievable mean step.
+        #     Source frequencies are rounded to whole Hz by the worker.
+        with (
+            qt6c.QSignalBlocker(self.spinbox_points),
+            qt6c.QSignalBlocker(self.spinbox_step),
+        ):
+            self.spinbox_points.setMaximum(min(100001, span + 1))
+            if self.sender() is self.spinbox_step:
+                self.spinbox_points.setValue(
+                    round(span / self.spinbox_step.value()) + 1
+                )
+            self.spinbox_step.setRange(max(1, span / 100000), span)
+            self.spinbox_step.setValue(
+                span / (self.spinbox_points.value() - 1)
+            )
+        # }}}
+
+    def on_power_edit(self):
+        if self.textbox_power.hasAcceptableInput():
+            self.textbox_power.setText(
+                f"{float(self.textbox_power.text()):.1f}"
+            )
 
     def update_controls(self):
-        busy = self.worker is not None or self.repeating
-        valid = all(
-            w.hasAcceptableInput()
-            for w in [self.textbox1, self.textbox2, self.textbox_power]
-        )
-        if valid:
-            valid = float(self.textbox1.text()) < float(self.textbox2.text())
+        busy = self.worker is not None or self.repeating or self.closing
+        valid_range = all(
+            w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
+        ) and float(self.textbox1.text()) < float(self.textbox2.text())
+        valid = valid_range and self.textbox_power.hasAcceptableInput()
         configured = bool(PROLOGIX_IP) and GIGATRONICS_ADDRESS is not None
         self.draw_button.setEnabled(valid and configured and not busy)
         self.repeat_button.setEnabled(valid and configured and not busy)
@@ -163,16 +176,13 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.textbox2,
             self.textbox_power,
             self.spinbox_points,
+            self.spinbox_step,
             self.spinbox_settling,
             self.mpl_toolbar,
             self.canvas,
         ]:
             w.setEnabled(not busy)
-
-    def on_recapture(self):
-        if self.worker is not None or not self.draw_button.isEnabled():
-            return
-        self.start_sweep()
+        self.spinbox_step.setEnabled(valid_range and not busy)
 
     def on_reset_screen(self):
         if self.worker is not None or self.repeating:
@@ -251,38 +261,32 @@ class ReflectionWindow(qt6w.QMainWindow):
         if not self.repeat_button.isEnabled():
             return
         self.repeating = True
-        self.start_sweep()
+        self.on_recapture()
 
-    def start_sweep(self):
+    def on_recapture(self):
         if self.worker is not None or self.closing:
             return
         try:
+            self.on_power_edit()
             if not self.textbox_power.hasAcceptableInput():
                 raise ValueError("Source power must be -50 to +20 dBm")
-            # {{{ HIDAPI initializes on import. On macOS its run loop must
-            #     outlive individual workers, or a later enumeration traps.
-            if sys.platform == "darwin":
-                import_module("hid")
-            # }}}
-            # {{{ Support both direct script launch and package imports.
-            if __package__:
-                from .microwave_reflection_worker import ReflectionWorker
-            else:
-                from microwave_reflection_worker import ReflectionWorker
-            # }}}
+            from Instruments.microwave_reflection_worker import (
+                ReflectionWorker,
+            )
+
             worker = ReflectionWorker(
+                self.source,
                 float(self.textbox1.text()) * 1e9,
                 float(self.textbox2.text()) * 1e9,
                 float(self.textbox_power.text()),
-                source_serial=None,
                 prologix_ip=PROLOGIX_IP,
                 prologix_port=PROLOGIX_PORT,
                 gpib_address=GIGATRONICS_ADDRESS,
-                points=self.spinbox_points.value(),
+                points=int(self.spinbox_points.value()),
                 settling_ms=self.spinbox_settling.value(),
                 parent=self,
             )
-        except Exception as error:
+        except (ValueError, ImportError) as error:
             self.repeating = False
             self.update_controls()
             self.status_text.setText(f"Cannot start sweep: {error}")
@@ -293,7 +297,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.sweep_clock.start()
         self.elapsed_timer.start()
         self.update_elapsed()
-        self.progress_bar.setRange(0, self.spinbox_points.value())
+        self.progress_bar.setRange(0, int(self.spinbox_points.value()))
         self.progress_bar.setValue(0)
         self.axes.set_xlim(
             float(self.textbox1.text()), float(self.textbox2.text())
@@ -303,7 +307,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.regen_plots()
         self.status_text.setText("Connecting instruments; preparing sweep…")
         worker.progress.connect(self.on_progress)
-        worker.result.connect(self.on_result)
+        worker.result.connect(self.set_trace)
         worker.failed.connect(self.on_failure)
         worker.finished.connect(self.on_finished)
         self.update_controls()
@@ -312,13 +316,11 @@ class ReflectionWindow(qt6w.QMainWindow):
     def on_stop(self):
         self.repeating = False
         self.repeat_timer.stop()
-        if self.worker is None:
-            self.update_controls()
-            return
-        self.worker.stop()
-        self.status_text.setText(
-            "Stopping — waiting for instrument I/O and RF-off cleanup…"
-        )
+        if self.worker is not None:
+            self.worker.stop()
+            self.status_text.setText(
+                "Stopping — waiting for instrument I/O and RF-off cleanup…"
+            )
         self.update_controls()
 
     @qt6c.Slot(object, int)
@@ -331,12 +333,11 @@ class ReflectionWindow(qt6w.QMainWindow):
             )
 
     @qt6c.Slot(object)
-    def on_result(self, data):
-        self.set_trace(data)
-
     def set_trace(self, data):
         # Keep at most six traces, including the current partial sweep.
         if data is not None and len(data.data):
+            if not self.traces:
+                self.axes.yaxis.set_major_locator(AutoLocator())
             if self.traces and self.traces[-1] is self.data:
                 self.traces[-1] = data
             else:
@@ -378,7 +379,6 @@ class ReflectionWindow(qt6w.QMainWindow):
             or self.data.get_prop("status") != "complete"
         ):
             self.repeating = False
-        self.update_controls()
         if self.acquisition_error:
             self.status_text.setText(
                 "Sweep failed — retained data may be incomplete. "
@@ -398,6 +398,7 @@ class ReflectionWindow(qt6w.QMainWindow):
                 if self.data.get_prop("rf_status") == "off":
                     message += " RF off."
             self.status_text.setText(message)
+        self.update_controls()
         if self.closing:
             self.close()
         elif self.repeating:
@@ -405,41 +406,20 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.repeat_timer.start(0)
 
     def closeEvent(self, event):
-        self.repeating = False
-        self.repeat_timer.stop()
+        self.on_stop()
         if self.worker is not None:
             self.closing = True
-            self.on_stop()
             event.ignore()
             return
-        # Connection values come only from active.ini, never Qt preferences.
-        for key, widget in [
-            ("start_GHz", self.textbox1),
-            ("stop_GHz", self.textbox2),
-            ("power_dBm", self.textbox_power),
-        ]:
-            self.settings.setValue(
-                key, widget.text() if widget.hasAcceptableInput() else ""
-            )
-        self.settings.setValue("points", self.spinbox_points.value())
-        self.settings.setValue("settling_ms", self.spinbox_settling.value())
-        self.settings.setValue("show_grid", self.grid_cb.isChecked())
-        self.settings.sync()
-        if self.settings.status() != qt6c.QSettings.NoError:
-            qt6w.QMessageBox.warning(
-                self,
-                "Settings not saved",
-                "Could not write MWreflect preferences.",
-            )
         event.accept()
 
     def regen_plots(self):
-        self.axes.set_xlabel("Frequency / GHz", color="white")
-        self.axes.set_ylabel("Reflected power / dBm", color="white")
         self.axes.grid(self.grid_cb.isChecked())
         self.minimum_marker.set_data([], [])
         self.minimum_text.set_text("")
-        for line in self.trace_lines:
+        for line in self.trace_lines[
+            : len(self.trace_lines) - len(self.traces)
+        ]:
             line.set_data([], [])
         if self.traces:
             lower = min(d.getaxis("frequency")[0] for d in self.traces) / 1e9
@@ -459,10 +439,9 @@ class ReflectionWindow(qt6w.QMainWindow):
                 )
                 line.set_linestyle(
                     "--"
-                    if data.get_prop("status") in ["cancelled", "error"]
+                    if data.get_prop("status") in ["canceled", "error"]
                     else "-"
                 )
-            self.axes.yaxis.set_major_locator(AutoLocator())
             self.axes.relim()
             self.axes.autoscale_view(scalex=False)
             for data in reversed(self.traces):
@@ -494,6 +473,8 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.fig.set_facecolor("none")
         self.canvas.setStyleSheet("background-color:transparent;")
         self.axes = self.fig.add_subplot(111)
+        self.axes.set_xlabel("Frequency / GHz", color="white")
+        self.axes.set_ylabel("Reflected power / dBm", color="white")
         self.axes.set_facecolor("#202020")
         self.axes.tick_params(colors="white", grid_color="#606060")
         for spine in self.axes.spines.values():
@@ -503,7 +484,6 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.trace_lines = [
             self.axes.plot([], [], ".-", color="#70d6ff")[0] for _ in range(6)
         ]
-        self.trace_line = self.trace_lines[-1]
         (self.minimum_marker,) = self.axes.plot([], [], "o", color="#ffdd66")
         self.minimum_text = self.axes.text(
             0.02,
@@ -521,7 +501,6 @@ class ReflectionWindow(qt6w.QMainWindow):
                 self.plot_save_action = action
                 action.triggered.disconnect()
                 action.triggered.connect(lambda: self.save_file("plot"))
-                action.setEnabled(False)
                 action.setToolTip("Save the displayed figure as PNG.")
         # }}}
 
@@ -549,7 +528,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         for label, w, lower, upper, decimals in [
             ("Start / GHz", self.textbox1, 5.0, 9.0, 9),
             ("Stop / GHz", self.textbox2, 5.0, 9.0, 9),
-            ("Source power / dBm", self.textbox_power, -50.0, 20.0, 1),
+            ("Source power / dBm", self.textbox_power, -50.0, 20.0, 9),
         ]:
             validator = qt6g.QDoubleValidator(lower, upper, decimals, w)
             validator.setNotation(qt6g.QDoubleValidator.StandardNotation)
@@ -559,18 +538,32 @@ class ReflectionWindow(qt6w.QMainWindow):
             sweep_form.addRow(label, w)
         for w in [self.textbox1, self.textbox2, self.textbox_power]:
             w.textChanged.connect(self.on_textchange)
+        self.textbox_power.editingFinished.connect(self.on_power_edit)
         self.textbox_power.setToolTip(
             "Allowed: -50 to +20 dBm (below the requested +22 dBm ceiling). "
-            "Choose a power suitable for the resonator and sensor."
+            "Rounded to the nearest 0.1 dBm. Choose a suitable bench power."
         )
         # }}}
 
         # {{{ Sampling controls and MWtune's grid checkbox.
         sampling_box = qt6w.QGroupBox("Sampling")
         sampling_form = qt6w.QFormLayout(sampling_box)
-        self.spinbox_points = qt6w.QSpinBox()
+        self.spinbox_points = SamplingSpinBox()
+        self.spinbox_points.setDecimals(0)
         self.spinbox_points.setRange(2, 100001)
         self.spinbox_points.setValue(101)
+        self.spinbox_step = SamplingSpinBox()
+        self.spinbox_step.setDecimals(0)
+        self.spinbox_step.setRange(1, 4e9)
+        self.spinbox_step.setToolTip(
+            "Mean frequency step rounded to Hz; device resolution is 1 Hz. "
+            "Both endpoints are retained, with at most 100001 points. "
+            "Individual spacings may differ by 1 Hz after rounding."
+        )
+        for w in [self.spinbox_points, self.spinbox_step]:
+            w.setKeyboardTracking(False)
+            w.setCorrectionMode(qt6w.QAbstractSpinBox.CorrectToNearestValue)
+            w.valueChanged.connect(self.on_sampling_edit)
         self.spinbox_settling = qt6w.QDoubleSpinBox()
         self.spinbox_settling.setRange(0, 10000)
         self.spinbox_settling.setDecimals(1)
@@ -579,9 +572,12 @@ class ReflectionWindow(qt6w.QMainWindow):
             "Additional source settling time before each meter reading."
         )
         self.grid_cb = qt6w.QCheckBox("Show &Grid")
-        self.grid_cb.setChecked(False)
         self.grid_cb.stateChanged.connect(self.regen_plots)
-        sampling_form.addRow("Points", self.spinbox_points)
+        sampling_row = qt6w.QHBoxLayout()
+        sampling_row.addWidget(self.spinbox_points)
+        sampling_row.addWidget(qt6w.QLabel("Frequency step / Hz"))
+        sampling_row.addWidget(self.spinbox_step)
+        sampling_form.addRow("Points", sampling_row)
         sampling_form.addRow("Settling / ms", self.spinbox_settling)
         sampling_form.addRow(self.grid_cb)
         # }}}
@@ -602,7 +598,6 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.save_plot_button,
             self.reset_screen_button,
         ]:
-            w.setEnabled(False)
             self.button_vbox.addWidget(w)
         self.draw_button.setToolTip(
             "Enter frequency limits and power; set connections in active.ini."
@@ -640,6 +635,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.textbox2,
             self.textbox_power,
             self.spinbox_points,
+            self.spinbox_step,
             self.spinbox_settling,
             self.grid_cb,
             self.draw_button,
@@ -682,9 +678,21 @@ class ReflectionWindow(qt6w.QMainWindow):
 
 def main():
     app = qt6w.QApplication(sys.argv)
-    tunwin = ReflectionWindow()
-    tunwin.show()
-    app.exec()
+    # {{{ Like MWtune, main owns the source for the window's lifetime.
+    #     Importing HIDAPI here also keeps its macOS run loop alive.
+    from Instruments.minicircuits_ssg import MiniCircuitsSSG
+
+    with MiniCircuitsSSG() as source:
+        tunwin = ReflectionWindow(source)
+        tunwin.show()
+        try:
+            app.exec()
+        finally:
+            # Never release USB while a worker still uses it.
+            if tunwin.worker is not None:
+                tunwin.worker.stop()
+                tunwin.worker.wait()
+    # }}}
 
 
 if __name__ == "__main__":

@@ -81,36 +81,31 @@ class TestMiniCircuitsSSG(unittest.TestCase):
             self.assertEqual(source.model, "SSG-5N9G-RC")
             self.assertEqual(source.serial_number, "12345")
             self.assertEqual(source.firmware, "C3")
-            self.assertFalse(source.get_rf())
+            self.assertFalse(source.rf)
             self.assertEqual(
                 self.usb.packets[0], b"\x00\x2a:MN?" + b"\x00" * 59
             )
             self.assertTrue(all(len(p) == 65 for p in self.usb.packets))
             self.assertTrue(all(a == (64, 250) for a in self.usb.read_args))
-            source.set_rf(True)
-            self.assertTrue(source.get_rf())
+            source.rf = True
+            self.assertTrue(source.rf)
         self.assertFalse(self.usb.rf)
         self.assertTrue(self.usb.closed)
         self.assertIsNone(source.connection)
         source.close()
         with self.assertRaisesRegex(RuntimeError, "closed"):
-            source.get_freq()
+            source.freq
         self.hid.enumerate.assert_called_once_with(0x20CE, 0x0012)
 
-    def test_multiple_devices_require_a_unique_serial(self):
+    def test_multiple_devices_are_rejected(self):
         self.hid.enumerate.return_value.append(
             {"path": b"source-b", "serial_number": "54321"}
         )
-        with self.assertRaisesRegex(ValueError, "unique"):
+        with self.assertRaisesRegex(ValueError, "exactly one"):
             driver.MiniCircuitsSSG()
         self.hid.device.assert_not_called()
-        self.usb.replies[":SN?"] = "SN=54321"
-        with driver.MiniCircuitsSSG("54321"):
-            self.assertEqual(self.usb.path, b"source-b")
 
-    def test_missing_serial_or_device_does_not_open_anything(self):
-        with self.assertRaises(OSError):
-            driver.MiniCircuitsSSG("missing")
+    def test_missing_device_does_not_open_anything(self):
         self.hid.enumerate.return_value = []
         with self.assertRaises(OSError):
             driver.MiniCircuitsSSG()
@@ -152,9 +147,9 @@ class TestMiniCircuitsSSG(unittest.TestCase):
             self.assertEqual(source.frequency_limits, (5.5e9, 8.5e9))
             self.assertEqual(source.power_limits, (-40, 15))
             with self.assertRaises(ValueError):
-                source.set_freq(5e9)
+                source.freq = 5e9
             with self.assertRaises(ValueError):
-                source.set_power(20)
+                source.power = 20
 
     def test_empty_usb_serial_uses_scpi_identity_and_disables_rf(self):
         for usb_serial in ["", None]:
@@ -165,7 +160,7 @@ class TestMiniCircuitsSSG(unittest.TestCase):
                 self.usb.replies[":SN?"] = "SN=12508130020"
                 with driver.MiniCircuitsSSG() as source:
                     self.assertEqual(source.serial_number, "12508130020")
-                    self.assertFalse(source.get_rf())
+                    self.assertFalse(source.rf)
                 self.assertTrue(self.usb.closed)
 
     def test_empty_scpi_serial_is_rejected_even_without_usb_serial(self):
@@ -213,23 +208,23 @@ class TestMiniCircuitsSSG(unittest.TestCase):
                 self.assertFalse(self.usb.rf)
                 self.usb.replies[command] = original
 
-    def test_frequency_power_units_and_acknowledgements(self):
+    def test_frequency_power_units_and_acknowledgments(self):
         with driver.MiniCircuitsSSG() as source:
-            for acknowledgement in ["1", "Frequency Set"]:
-                self.usb.replies[":FREQ:6500125001Hz"] = acknowledgement
-                source.set_freq(6500125001)
+            for acknowledgment in ["1", "Frequency Set"]:
+                self.usb.replies[":FREQ:6500125001Hz"] = acknowledgment
+                source.freq = 6500125001
                 self.assertEqual(
                     self.usb.packets[-1],
                     b"\x00\x2a:FREQ:6500125001Hz" + b"\x00" * 45,
                 )
-            self.assertEqual(source.get_freq(), 6500125001)
-            source.set_power(-10.2)
+            self.assertEqual(source.freq, 6500125001)
+            source.power = -10.2
             self.assertIn(b":PWR:-10.2\x00", self.usb.packets[-1])
-            self.assertEqual(source.get_power(), -10.2)
+            self.assertEqual(source.power, -10.2)
             for value in [5e9, 9e9]:
-                source.set_freq(value)
+                source.freq = value
             for value in [-50, 20]:
-                source.set_power(value)
+                source.power = value
 
     def test_invalid_settings_are_rejected_before_writing(self):
         with driver.MiniCircuitsSSG() as source:
@@ -242,57 +237,57 @@ class TestMiniCircuitsSSG(unittest.TestCase):
                 float("inf"),
             ]:
                 with self.subTest(value=value), self.assertRaises(ValueError):
-                    source.set_freq(value)
+                    source.freq = value
             for value in [-51, 21, float("nan"), float("inf")]:
                 with self.subTest(value=value), self.assertRaises(ValueError):
-                    source.set_power(value)
+                    source.power = value
             for value in ["OFF", 1, None]:
                 with self.subTest(value=value), self.assertRaises(ValueError):
-                    source.set_rf(value)
+                    source.rf = value
             self.assertEqual(len(self.usb.packets), count)
 
     def test_command_rejection_is_not_silently_accepted(self):
         with driver.MiniCircuitsSSG() as source:
             self.usb.replies[":PWR:-10"] = "0"
             with self.assertRaisesRegex(RuntimeError, "rejected"):
-                source.set_power(-10)
+                source.power = -10
             self.usb.replies[":FREQ:6000000000Hz"] = "ERROR"
             with self.assertRaisesRegex(RuntimeError, "rejected"):
-                source.set_freq(6e9)
+                source.freq = 6e9
 
     def test_bad_readbacks_are_rejected(self):
         with driver.MiniCircuitsSSG() as source:
-            for command, method in [
-                (":FREQ?", source.get_freq),
-                (":PWR?", source.get_power),
+            for command, attribute in [
+                (":FREQ?", "freq"),
+                (":PWR?", "power"),
             ]:
                 for value in ["nan", "inf", "ERROR"]:
                     with self.subTest(command=command, value=value):
                         self.usb.replies[command] = value
                         with self.assertRaises(ValueError):
-                            method()
+                            getattr(source, attribute)
             self.usb.replies[":PWR:RF?"] = "UNKNOWN"
             with self.assertRaises(ValueError):
-                source.get_rf()
+                source.rf
             self.usb.replies.pop(":PWR:RF?")
 
     def test_rf_state_must_agree_with_the_command(self):
         with driver.MiniCircuitsSSG() as source:
             self.usb.replies[":PWR:RF?"] = "OFF"
             with self.assertRaisesRegex(RuntimeError, "did not match"):
-                source.set_rf(True)
+                source.rf = True
 
     def test_invalid_commands_do_not_write_or_poison_the_session(self):
         with driver.MiniCircuitsSSG() as source:
             count = len(self.usb.packets)
-            for command in ["", "A" * 64, ":MN?\n", ":MN?\x00", "ş"]:
+            for command in ["", "A" * 64, ":MN?\n", ":MN?\x00", "\u00e9"]:
                 with (
                     self.subTest(command=command),
                     self.assertRaises(ValueError),
                 ):
                     source.respond(command)
             self.assertEqual(len(self.usb.packets), count)
-            self.assertEqual(source.get_power(), -10.2)
+            self.assertEqual(source.power, -10.2)
 
     def test_bad_packets_and_timeouts_invalidate_the_session(self):
         for reply in [
@@ -309,12 +304,12 @@ class TestMiniCircuitsSSG(unittest.TestCase):
                 source = driver.MiniCircuitsSSG(timeout_ms=123)
                 self.usb.raw_reply = reply
                 with self.assertRaises((OSError, ValueError)):
-                    source.get_power()
+                    source.power
                 self.assertEqual(self.usb.read_args[-1], (64, 123))
                 count = len(self.usb.packets)
                 self.usb.raw_reply = None
                 with self.assertRaisesRegex(RuntimeError, "reconnect"):
-                    source.get_power()
+                    source.power
                 self.assertEqual(len(self.usb.packets), count)
                 with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
                     source.close()
@@ -326,7 +321,7 @@ class TestMiniCircuitsSSG(unittest.TestCase):
         read_count = len(self.usb.read_args)
         with mock.patch.object(self.usb, "write", return_value=64):
             with self.assertRaisesRegex(OSError, "Incomplete"):
-                source.get_power()
+                source.power
             self.assertEqual(len(self.usb.read_args), read_count)
         with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
             source.close()
@@ -346,7 +341,7 @@ class TestMiniCircuitsSSG(unittest.TestCase):
                 with mock.patch.object(
                     self.usb, "read", side_effect=OSError("disconnected")
                 ):
-                    source.get_power()
+                    source.power
         self.assertTrue(self.usb.closed)
         self.assertIn("unconfirmed", caught.exception.__notes__[0])
 

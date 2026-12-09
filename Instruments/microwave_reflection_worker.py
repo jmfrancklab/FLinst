@@ -23,6 +23,8 @@ class ReflectionWorker(qt6c.QThread):
     acquisition and cleanup errors. Wait for QThread.finished before
     releasing this object or starting another sweep; never terminate it.
     A pending instrument call finishes or times out before cancellation.
+    The source belongs to main's with block. Turn RF off after each sweep;
+    main closes USB after the worker finishes.
     """
 
     progress = qt6c.Signal(object, int)
@@ -31,11 +33,11 @@ class ReflectionWorker(qt6c.QThread):
 
     def __init__(
         self,
+        source,
         start_Hz,
         stop_Hz,
         power_dBm,
         *,
-        source_serial,
         prologix_ip,
         gpib_address,
         prologix_port=1234,
@@ -44,6 +46,7 @@ class ReflectionWorker(qt6c.QThread):
         parent=None,
     ):
         super().__init__(parent)
+        self.source = source
         if not 5e9 <= start_Hz < stop_Hz <= 9e9:
             raise ValueError("Specify increasing limits within 5–9 GHz")
         if not -50 <= power_dBm <= 20:
@@ -67,7 +70,6 @@ class ReflectionWorker(qt6c.QThread):
             "power_dBm": float(power_dBm),
             "points": points,
             "settling_ms": float(settling_ms),
-            "source_serial": source_serial,
             "prologix_ip": prologix_ip,
             "prologix_port": prologix_port,
             "gpib_address": gpib_address,
@@ -87,11 +89,7 @@ class ReflectionWorker(qt6c.QThread):
         """Reject command, execution, and measurement errors (ESR bits 3–5)."""
         meter.write("*ESR?")
         response = meter.readline(complete=True)
-        if (
-            len(response) != 3
-            or not response.isascii()
-            or not response.isdigit()
-        ):
+        if re.fullmatch("[0-9]{3}", response) is None:
             raise ValueError(f"Malformed meter status: {response!r}")
         status = int(response)
         if status > 255 or status & 0x38:
@@ -115,9 +113,6 @@ class ReflectionWorker(qt6c.QThread):
                 .name("reflection")
             )
             data.set_prop("acq_params", self.settings.copy())
-            # Empty serial means automatic selection and survives HDF5 storage.
-            if self.settings["source_serial"] is None:
-                data.get_prop("acq_params")["source_serial"] = ""
             data.set_prop(
                 "started_utc", datetime.now(timezone.utc).isoformat()
             )
@@ -126,12 +121,10 @@ class ReflectionWorker(qt6c.QThread):
                 return
 
             # {{{ Import drivers only when an explicitly requested sweep runs.
-            from Instruments.minicircuits_ssg import MiniCircuitsSSG
             from Instruments.gpib_eth import prologix_connection
             from Instruments.gigatronics import gigatronics
 
-            rf_status = "unconfirmed"
-            source = MiniCircuitsSSG(self.settings["source_serial"])
+            source = self.source
             rf_status = "off"
             data.set_prop(
                 "source_identification",
@@ -173,8 +166,8 @@ class ReflectionWorker(qt6c.QThread):
                     return
                 meter.write(command)
                 self.check_meter(meter, command)
-            source.set_power(self.settings["power_dBm"])
-            data.set_prop("source_power_readback_dBm", source.get_power())
+            source.power = self.settings["power_dBm"]
+            data.set_prop("source_power_readback_dBm", source.power)
             if not np.isclose(
                 data.get_prop("source_power_readback_dBm"),
                 self.settings["power_dBm"],
@@ -187,8 +180,8 @@ class ReflectionWorker(qt6c.QThread):
             for index, frequency in enumerate(self.frequencies):
                 if self.cancel.is_set():
                     break
-                source.set_freq(frequency)
-                readback = source.get_freq()
+                source.freq = frequency
+                readback = source.freq
                 if (
                     not np.isfinite(readback)
                     or abs(readback - frequency) > 0.5
@@ -199,20 +192,13 @@ class ReflectionWorker(qt6c.QThread):
                     break
                 if index == 0:
                     rf_status = "unconfirmed"
-                    source.set_rf(True)
+                    source.rf = True
                 if self.cancel.wait(self.settings["settling_ms"] / 1000):
                     break
                 meter.write("TR2")
                 # Read once: read_power() retries could conceal a bad reading.
                 response = meter.readline(complete=True)
-                if (
-                    re.fullmatch(
-                        r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
-                        r"(?:[Ee][+-]?[0-9]+)?",
-                        response.strip(),
-                    )
-                    is None
-                ):
+                if not response.isascii() or "_" in response:
                     raise ValueError(
                         f"Malformed reflected power: {response!r}"
                     )
@@ -237,7 +223,16 @@ class ReflectionWorker(qt6c.QThread):
                 if instrument is None:
                     continue
                 try:
-                    instrument.close()
+                    if name == "Source":
+                        try:
+                            source.rf = False
+                        except Exception:
+                            # A failed USB exchange needs close()'s raw
+                            # RF-off attempt before the session is released.
+                            source.close()
+                            raise
+                    else:
+                        instrument.close()
                     if name == "Source":
                         rf_status = "off"
                 except Exception as error:
@@ -256,7 +251,7 @@ class ReflectionWorker(qt6c.QThread):
                         else (
                             "complete"
                             if count == len(self.frequencies)
-                            else "cancelled"
+                            else "canceled"
                         )
                     ),
                 )
