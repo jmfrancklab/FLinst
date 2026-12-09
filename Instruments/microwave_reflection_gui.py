@@ -6,6 +6,7 @@ under a public-domain license.
 
 import sys
 import configparser
+from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import PySide6.QtCore as qt6c
@@ -150,6 +151,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.save_data_button,
             self.save_plot_button,
             self.plot_save_action,
+            self.reset_screen_button,
         ]:
             control.setEnabled(bool(self.traces) and not busy)
         self.stop_button.setEnabled(
@@ -171,6 +173,24 @@ class ReflectionWindow(qt6w.QMainWindow):
         if self.worker is not None or not self.draw_button.isEnabled():
             return
         self.start_sweep()
+
+    def on_reset_screen(self):
+        if self.worker is not None or self.repeating:
+            return
+        self.traces.clear()
+        self.data = None
+        self.last_elapsed = None
+        self.progress_bar.setValue(0)
+        self.update_elapsed()
+        self.axes.set_xlim(5, 9)
+        self.axes.set_ylim(0, 1)
+        self.mpl_toolbar.update()
+        self.regen_plots()
+        self.on_textchange()
+        if not self.acquisition_error:
+            self.status_text.setText(
+                "Screen cleared; retained traces removed."
+            )
 
     def save_file(self, kind):
         if self.worker is not None or self.repeating or not self.traces:
@@ -239,6 +259,11 @@ class ReflectionWindow(qt6w.QMainWindow):
         try:
             if not self.textbox_power.hasAcceptableInput():
                 raise ValueError("Source power must be -50 to +20 dBm")
+            # {{{ HIDAPI initializes on import. On macOS its run loop must
+            #     outlive individual workers, or a later enumeration traps.
+            if sys.platform == "darwin":
+                import_module("hid")
+            # }}}
             # {{{ Support both direct script launch and package imports.
             if __package__:
                 from .microwave_reflection_worker import ReflectionWorker
@@ -568,12 +593,14 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.stop_button = qt6w.QPushButton("Stop")
         self.save_data_button = qt6w.QPushButton("Save Data")
         self.save_plot_button = qt6w.QPushButton("Save Plot")
+        self.reset_screen_button = qt6w.QPushButton("Reset Screen")
         for w in [
             self.draw_button,
             self.repeat_button,
             self.stop_button,
             self.save_data_button,
             self.save_plot_button,
+            self.reset_screen_button,
         ]:
             w.setEnabled(False)
             self.button_vbox.addWidget(w)
@@ -589,6 +616,10 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.save_data_button.clicked.connect(lambda: self.save_file("data"))
         self.save_plot_button.setToolTip("Save the displayed figure as PNG.")
         self.save_plot_button.clicked.connect(lambda: self.save_file("plot"))
+        self.reset_screen_button.setToolTip(
+            "Clear all retained traces. Save Data first to keep them."
+        )
+        self.reset_screen_button.clicked.connect(self.on_reset_screen)
         # }}}
 
         # {{{ Keep MWtune's plot, toolbar, and lower row of box layouts.
@@ -616,6 +647,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.stop_button,
             self.save_data_button,
             self.save_plot_button,
+            self.reset_screen_button,
         ]
         for first, second in zip(tab_order[:-1], tab_order[1:]):
             qt6w.QWidget.setTabOrder(first, second)

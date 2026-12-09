@@ -203,6 +203,11 @@ They are separate from `active.ini`. Restoring them never starts a sweep or
 enables RF. Trace history is not persisted automatically; save before closing
 or before old traces leave the six-trace history.
 
+**Reset Screen** clears all retained traces and the minimum marker, then
+resets progress and elapsed time. Save Data first if you want to keep these
+traces. Sweep settings and files already saved are unchanged. The button is
+disabled during acquisition or repetition, and when there are no traces.
+
 ## Acceptance record — 2026-12-08
 
 | Platform | Installation / GUI | USB / bench measurements |
@@ -241,6 +246,18 @@ bench. Setup errors now identify the last command and stop before RF-on.
 This check did not trigger a reading or enable RF; a full sweep remains
 pending.
 
+The macOS second-capture `trace trap` was reproduced in `hid.enumerate()`
+with the native Cocoa GUI, real USB source, and substitute meter data.
+RF-on and source frequency/power writes were blocked in this diagnostic.
+HIDAPI was first imported inside a short-lived worker. The GUI now imports
+`hid` on its main thread at the first explicit capture request; device I/O
+remains in the worker. Window startup still opens no instruments. This
+follows HIDAPI's [macOS threading requirements][hid-threads].
+The corrected GUI completed five consecutive 101-point diagnostic cycles
+with real USB identity/RF-off cleanup and substitute readings. The same test
+failed on cycle two before the fix. The regression suite passed 88 tests
+and 103 subtests. Full RF sweeps remain a separate acceptance step.
+
 For each OS, finish acceptance by recording the instrument serials, versions,
 USB identification and RF-off settings readback, and the verified bench band
 and power. Then separately verify RF switching with the setup ready, compare
@@ -252,3 +269,4 @@ remaining RF measurement acceptance steps are pending on all three platforms.
 [psp]: https://jmfrancklab.github.io/pyspecdata/
 [udev]: https://github.com/libusb/hidapi/blob/master/udev/69-hid.rules
 [meter]: https://www.artisantg.com/info/Gigatonics_8540C_Series_Manual.pdf
+[hid-threads]: https://github.com/libusb/hidapi/wiki/Multi%E2%80%90threading-Notes

@@ -39,6 +39,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.bench = worker_tests.TestReflectionWorker()
         self.bench.setUp()
         self.addCleanup(self.bench.doCleanups)
+        self.hid_import = mock.Mock()
         for patcher in [
             mock.patch.dict(
                 sys.modules,
@@ -47,6 +48,9 @@ class TestReflectionGUI(unittest.TestCase):
             mock.patch.object(gui, "PROLOGIX_IP", "test.invalid"),
             mock.patch.object(gui, "GIGATRONICS_ADDRESS", 13),
             mock.patch.object(qt6w.QMessageBox, "warning"),
+            mock.patch.object(
+                gui, "import_module", self.hid_import, create=True
+            ),
         ]:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -131,6 +135,37 @@ class TestReflectionGUI(unittest.TestCase):
                 self.assertFalse(self.bench.events)
         self.window.textbox_power.setText("20")
         self.assertTrue(self.window.draw_button.isEnabled())
+
+    def test_macos_initializes_hid_on_gui_thread_before_each_capture(self):
+        self.hid_import.assert_not_called()
+        imports = []
+        self.hid_import.side_effect = lambda name: imports.append(
+            (name, threading.get_ident())
+        )
+        self.enter_settings()
+        with mock.patch.object(gui.sys, "platform", "darwin"):
+            for index in range(2):
+                self.bench.powers = iter(["-10", "-30", "-12"])
+                self.window.draw_button.click()
+                self.assertEqual(
+                    imports, [("hid", threading.get_ident())] * (index + 1)
+                )
+                self.wait_until(lambda: self.window.worker is None)
+                self.assertTrue(self.window.isVisible())
+                self.assertFalse(self.window.acquisition_error)
+        self.assertEqual(len(self.window.traces), 2)
+
+    def test_missing_hid_does_not_start_worker_or_close_window(self):
+        self.enter_settings()
+        self.hid_import.side_effect = ModuleNotFoundError(
+            "No module named hid"
+        )
+        with mock.patch.object(gui.sys, "platform", "darwin"):
+            self.window.draw_button.click()
+        self.assertIsNone(self.window.worker)
+        self.assertFalse(self.bench.events)
+        self.assertTrue(self.window.isVisible())
+        self.assertIn("No module named hid", self.window.status_text.text())
 
     def test_single_sweep_plots_progress_and_marks_measured_minimum(self):
         self.enter_settings()
