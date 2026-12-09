@@ -12,7 +12,7 @@ Use Python 3.11 or later in an activated virtual environment. From this
 repository, run:
 
 ```bash
-python -m pip install ".[mwreflect]" --config-settings=setup-args=-Denable_spincore_pp=false
+python -m pip install . --config-settings=setup-args=-Denable_spincore_pp=false
 FLInst MWreflect
 ```
 
@@ -22,8 +22,8 @@ The default remains `true` for existing SpinCore installations. Dependency
 packages may still need build tools if pip cannot find compatible wheels;
 follow the [pyspecdata installation instructions][psp] in that case.
 
-The optional `mwreflect` group supplies PySide6, Matplotlib, pyspecdata, and
-HIDAPI. It also supplies `python-vxi11` and, on Python 3.13+, `standard-xdrlib`
+FLInst's dependencies include PySide6, Matplotlib, pyspecdata, and
+HIDAPI. They also include `python-vxi11` and, on Python 3.13+, `standard-xdrlib`
 because the existing `Instruments` package exports other instrument classes.
 MWreflect acquisition does not use VXI-11. Install **hidapi**, whose import
 name is `hid`; do not substitute the differently packaged `hid` project.
@@ -33,7 +33,7 @@ into that same environment first:
 
 ```bash
 python -m pip install meson-python meson ninja numpy setuptools swig
-python -m pip install -e ".[mwreflect]" --no-build-isolation --config-settings=setup-args=-Denable_spincore_pp=false
+python -m pip install -e . --no-build-isolation --config-settings=setup-args=-Denable_spincore_pp=false
 ```
 
 Without launcher integration, the checkout can also open the GUI directly:
@@ -42,9 +42,9 @@ Without launcher integration, the checkout can also open the GUI directly:
 python Instruments/microwave_reflection_gui.py
 ```
 
-Acquisition still requires the installed package and the `mwreflect`
-dependencies. As in MWtune, `main()` opens the USB source in a `with`
-block and passes it to the window. Startup identifies the source and
+Acquisition still requires the installed package and its dependencies. As in
+MWtune, `main()` opens the USB source in a `with` block and passes it to the
+window. Startup identifies the source and
 confirms RF off; frequency and power are only set for an explicit sweep.
 A connected source is now required to launch. The meter connects on capture.
 
@@ -185,8 +185,8 @@ Only the latest complete trace has a minimum marker. An endpoint minimum
 is explicitly marked as unresolved. Displayed sweep time includes connection
 setup, measurement, and cleanup; the additional settling setting alone does
 not determine refresh speed. The controller read timeout is 3 seconds and
-the TCP line deadline is 5 seconds; slow full averaging can cause a reported
-timeout and requires bench investigation.
+the existing Prologix socket read timeout is 5 seconds per read. Slow full
+averaging can cause a reported timeout.
 
 ## Saving and preferences
 

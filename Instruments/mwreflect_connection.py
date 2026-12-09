@@ -44,12 +44,10 @@ def main():
         # {{{ Query identity only. The Gigatronics constructor also selects
         #     free-running measurements and dBm, so use its transport here.
         #     Existing Prologix setup includes interface clear (++ifc).
-        with prologix_connection(
-            PROLOGIX_IP, PROLOGIX_PORT, timeout=5
-        ) as controller:
+        with prologix_connection(PROLOGIX_IP, PROLOGIX_PORT) as controller:
             with gpib_eth(controller, GIGATRONICS_ADDRESS) as meter:
                 meter.write("*IDN?")
-                identity = meter.readline(complete=True)
+                identity = meter.readline()
                 fields = [x.strip().upper() for x in identity.split(",")]
                 if (
                     len(fields) != 4

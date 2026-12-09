@@ -1,0 +1,33 @@
+name: Single-Use Definitions
+
+on: [push, pull_request]
+
+jobs:
+  single-use-definitions:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Check changed files for single-use definitions
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ "$BASE_SHA" == "0000000000000000000000000000000000000000" ]]; then
+            exit 0
+          fi
+          range="$BASE_SHA..$HEAD_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            range="$BASE_SHA...$HEAD_SHA"
+          fi
+          git diff --name-only -z --no-renames --diff-filter=AM "$range" -- '*.py' |
+            xargs -0 -r python .github/scripts/check_single_use.py

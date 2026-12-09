@@ -34,12 +34,15 @@ class TestCommandLauncher(unittest.TestCase):
         patcher = mock.patch.dict(sys.modules, self.modules)
         patcher.start()
         self.addCleanup(patcher.stop)
-        path = Path(__file__).resolve().parents[1] / "Instruments/cmd.py"
+        path = Path(__file__).resolve().parents[2] / "Instruments/cmd.py"
         spec = importlib.util.spec_from_file_location("flinst_cmd_test", path)
         self.command = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.command)
 
     def test_reflection_does_not_import_legacy_command_dependencies(self):
+        """Start MWreflect with legacy command dependencies unavailable so the
+        standalone launcher can run without them.
+        """
         original_import = builtins.__import__
 
         def checked_import(name, *args, **kwargs):
@@ -61,6 +64,9 @@ class TestCommandLauncher(unittest.TestCase):
         self.package.microwave_reflection_gui.main.assert_called_once_with()
 
     def test_legacy_command_names_and_argument_forwarding_are_preserved(self):
+        """Invoke the legacy subcommands and check that the dispatcher still
+        forwards their arguments as before.
+        """
         for command, handler in [
             ("NMRsignal", self.package.nmr_signal_gui.main),
             ("MWtune", self.package.microwave_tuning_gui.main),
@@ -84,6 +90,9 @@ class TestCommandLauncher(unittest.TestCase):
         self.package.microwave_reflection_gui.main.assert_not_called()
 
     def test_set_field_keeps_its_limits_and_context_managed_connection(self):
+        """Verify that the field command retains its bounds and closes its
+        connection through the context manager.
+        """
         with mock.patch.object(sys, "argv", ["FLInst", "setField", "3500"]):
             self.command.cmd()
         instrument = self.xepr.return_value.__enter__.return_value
@@ -98,6 +107,9 @@ class TestCommandLauncher(unittest.TestCase):
         self.assertEqual(self.xepr.return_value.__exit__.call_count, 3)
 
     def test_missing_or_unknown_command_lists_old_and_new_choices(self):
+        """Check that missing and unknown commands list all available choices
+        so users can recover from an invalid invocation.
+        """
         for arguments in [["FLInst"], ["FLInst", "unknown"]]:
             with (
                 self.subTest(arguments=arguments),

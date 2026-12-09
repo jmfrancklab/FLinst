@@ -88,7 +88,7 @@ class ReflectionWorker(qt6c.QThread):
     def check_meter(self, meter, command=None):
         """Reject command, execution, and measurement errors (ESR bits 3–5)."""
         meter.write("*ESR?")
-        response = meter.readline(complete=True)
+        response = meter.readline()
         if re.fullmatch("[0-9]{3}", response) is None:
             raise ValueError(f"Malformed meter status: {response!r}")
         status = int(response)
@@ -139,13 +139,12 @@ class ReflectionWorker(qt6c.QThread):
             connection = prologix_connection(
                 self.settings["prologix_ip"],
                 self.settings["prologix_port"],
-                timeout=5,
             )
             connection.socket.sendall(b"++read_tmo_ms 3000\r")
             meter = gigatronics(connection, self.settings["gpib_address"])
             meter.write("TR0")
             meter.write("*IDN?")
-            identification = meter.readline(complete=True)
+            identification = meter.readline()
             fields = identification.split(",")
             if len(fields) != 4 or fields[:2] != ["GIGA-TRONICS", "8541C"]:
                 raise ValueError(f"Expected an 8541C, got {identification!r}")
@@ -197,7 +196,7 @@ class ReflectionWorker(qt6c.QThread):
                     break
                 meter.write("TR2")
                 # Read once: read_power() retries could conceal a bad reading.
-                response = meter.readline(complete=True)
+                response = meter.readline()
                 if not response.isascii() or "_" in response:
                     raise ValueError(
                         f"Malformed reflected power: {response!r}"

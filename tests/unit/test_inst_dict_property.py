@@ -3,35 +3,32 @@ import pathlib
 import sys
 import types
 import unittest
+from unittest import mock
 import numpy as np
 from collections import OrderedDict
 
-# {{{ Provide a minimal Instruments package so the descriptor and shim mapping
-#     can be loaded in isolation from optional runtime dependencies.
-instruments_dir = pathlib.Path(__file__).resolve().parents[1] / "Instruments"
+# {{{ Load the descriptor and shim mapping with a stand-in HP6623A.
+#     Keep the temporary modules local so other suites import real drivers.
 instruments_pkg = types.ModuleType("Instruments")
-instruments_pkg.__path__ = [str(instruments_dir)]
-sys.modules["Instruments"] = instruments_pkg
+instruments_pkg.__path__ = [
+    str(pathlib.Path(__file__).resolve().parents[2] / "Instruments")
+]
 hp_module = types.ModuleType("Instruments.HP6623A")
 
 class StubHP6623A:
     pass
 
 hp_module.HP6623A = StubHP6623A
-sys.modules["Instruments.HP6623A"] = hp_module
-# }}}
-
-# {{{ Load the inst_dict_property descriptor directly from disk.
-inst_dict_property_module = importlib.import_module(
-    "Instruments.inst_dict_property"
-)
-# }}}
-
-# {{{ Load ShimDictMapping using the lightweight package context above.
-shim_mapping_module = importlib.import_module(
-    "Instruments.shim_current_mapping"
-)
-ShimDictMapping = shim_mapping_module.ShimDictMapping
+with mock.patch.dict(
+    sys.modules,
+    {"Instruments": instruments_pkg, "Instruments.HP6623A": hp_module},
+):
+    inst_dict_property_module = importlib.import_module(
+        "Instruments.inst_dict_property"
+    )
+    ShimDictMapping = importlib.import_module(
+        "Instruments.shim_current_mapping"
+    ).ShimDictMapping
 # }}}
 
 

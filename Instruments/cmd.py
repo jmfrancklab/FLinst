@@ -15,6 +15,7 @@ def set_field(arg):
 
 def cmd():
     # {{{ Launch MWreflect before importing legacy command dependencies.
+    # CODEX: NO -- this is a hacked carve-out for mwreflect NOT PERMITTED!!
     if len(sys.argv) > 1 and sys.argv[1] == "MWreflect":
         from Instruments.microwave_reflection_gui import main
 
