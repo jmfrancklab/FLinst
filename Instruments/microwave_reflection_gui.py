@@ -58,6 +58,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.setWindowTitle("MWreflect — resonator reflection")
         self.setGeometry(20, 20, 1500, 800)
         self.worker = None
+        self.calibration = None
         self.data = None
         self.traces = []
         self.repeating = False
@@ -267,6 +268,32 @@ class ReflectionWindow(qt6w.QMainWindow):
                 "Screen cleared; retained traces removed."
             )
 
+    def output_path(self, title, file_filter, suffixes):
+        parent = qt6w.QApplication.activeModalWidget() or self
+        filename, _ = qt6w.QFileDialog.getSaveFileName(
+            parent,
+            title,
+            "",
+            file_filter,
+            options=qt6w.QFileDialog.DontConfirmOverwrite,
+        )
+        if not filename:
+            return None
+        destination = Path(filename)
+        if destination.suffix.lower() not in suffixes:
+            destination = Path(str(destination) + suffixes[0])
+        if destination.exists():
+            answer = qt6w.QMessageBox.question(
+                parent,
+                "Replace existing file?",
+                f"Replace {destination}?",
+                qt6w.QMessageBox.Yes | qt6w.QMessageBox.No,
+                qt6w.QMessageBox.No,
+            )
+            if answer != qt6w.QMessageBox.Yes:
+                return None
+        return destination
+
     def save_file(self, kind):
         if self.worker is not None or self.repeating or not self.traces:
             return
@@ -274,28 +301,9 @@ class ReflectionWindow(qt6w.QMainWindow):
             "data": ("Save Data", "HDF5 (*.h5 *.hdf5)", [".h5", ".hdf5"]),
             "plot": ("Save Plot", "PNG (*.png)", [".png"]),
         }[kind]
-        filename, _ = qt6w.QFileDialog.getSaveFileName(
-            self,
-            title,
-            "",
-            file_filter,
-            options=qt6w.QFileDialog.DontConfirmOverwrite,
-        )
-        if not filename:
+        destination = self.output_path(title, file_filter, suffixes)
+        if destination is None:
             return
-        destination = Path(filename)
-        if destination.suffix.lower() not in suffixes:
-            destination = Path(str(destination) + suffixes[0])
-        if destination.exists():
-            answer = qt6w.QMessageBox.question(
-                self,
-                "Replace existing file?",
-                f"Replace {destination}?",
-                qt6w.QMessageBox.Yes | qt6w.QMessageBox.No,
-                qt6w.QMessageBox.No,
-            )
-            if answer != qt6w.QMessageBox.Yes:
-                return
         try:
             # {{{ Replace the destination only after the whole export succeeds.
             with TemporaryDirectory(
@@ -322,6 +330,29 @@ class ReflectionWindow(qt6w.QMainWindow):
             return
         self.statusBar().showMessage(f"Saved {destination}", 5000)
 
+    def on_calibrate(self):
+        if self.worker is not None or self.repeating:
+            return
+        if self.calibration is None:
+            from Instruments.mwreflect_calibration import CalibrationDialog
+
+            self.calibration = CalibrationDialog(
+                self, PROLOGIX_IP, PROLOGIX_PORT, GIGATRONICS_ADDRESS
+            )
+        self.calibration.show()
+
+    @property
+    def scope_settings(self):
+        return dict(
+            gds_ip=GDS_IP,
+            gds_port=GDS_PORT,
+            channel=self.scope_channel.currentIndex() + 1,
+            volts_per_div=self.scope_scale.currentData(),
+            offset_V=self.scope_offset.value(),
+            observation_ms=self.scope_observation.currentData(),
+            polarity=self.scope_polarity.currentData(),
+        )
+
     def on_repeat(self):
         if not self.repeat_button.isEnabled():
             return
@@ -329,7 +360,12 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.on_recapture()
 
     def on_recapture(self):
-        if self.worker is not None or self.closing:
+        if (
+            self.worker is not None
+            or self.closing
+            or (self.calibration is not None and self.calibration.isVisible())
+        ):
+            self.repeating = False
             return
         try:
             self.on_power_edit()
@@ -349,13 +385,7 @@ class ReflectionWindow(qt6w.QMainWindow):
                 prologix_ip=PROLOGIX_IP,
                 prologix_port=PROLOGIX_PORT,
                 gpib_address=GIGATRONICS_ADDRESS,
-                gds_ip=GDS_IP,
-                gds_port=GDS_PORT,
-                channel=self.scope_channel.currentIndex() + 1,
-                volts_per_div=self.scope_scale.currentData(),
-                offset_V=self.scope_offset.value(),
-                observation_ms=self.scope_observation.currentData(),
-                polarity=self.scope_polarity.currentData(),
+                **self.scope_settings,
                 points=int(self.spinbox_points.value()),
                 settling_ms=self.spinbox_settling.value(),
                 parent=self,
@@ -478,6 +508,14 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.repeat_timer.start(0)
 
     def closeEvent(self, event):
+        if (
+            self.calibration is not None
+            and self.calibration.worker is not None
+        ):
+            self.closing = True
+            self.calibration.reject()
+            event.ignore()
+            return
         self.on_stop()
         if self.worker is not None:
             self.closing = True
@@ -653,10 +691,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.scope_polarity.addItem("Negative", -1)
         self.scope_polarity.addItem("Positive (Option 003)", 1)
         self.calibration_button = qt6w.QPushButton("Calibrate Detector…")
-        self.calibration_button.setEnabled(False)
-        self.calibration_button.setToolTip(
-            "Detector calibration is not available yet."
-        )
+        self.calibration_button.clicked.connect(self.on_calibrate)
         for label, control in [
             ("Channel", self.scope_channel),
             ("Voltage scale", self.scope_scale),
@@ -915,9 +950,10 @@ def main():
             app.exec()
         finally:
             # Never release USB while a worker still uses it.
-            if tunwin.worker is not None:
-                tunwin.worker.stop()
-                tunwin.worker.wait()
+            for window in (tunwin, tunwin.calibration):
+                if window is not None and window.worker is not None:
+                    window.worker.stop()
+                    window.worker.wait()
     # }}}
 
 

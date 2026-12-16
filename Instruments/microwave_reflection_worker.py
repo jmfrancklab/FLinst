@@ -55,6 +55,7 @@ class ReflectionWorker(qt6c.QThread):
     main closes USB after the worker finishes.
     """
 
+    calibration = False
     progress = qt6c.Signal(object, int)
     result = qt6c.Signal(object)
     failed = qt6c.Signal(str)
@@ -158,6 +159,7 @@ class ReflectionWorker(qt6c.QThread):
                 meter_averaging="auto",
                 gpib_read_timeout_ms=3000,
             )
+        self.powers = [power_dBm]
         self.cancel = Event()
 
     def stop(self):
@@ -177,6 +179,18 @@ class ReflectionWorker(qt6c.QThread):
                 f"Gigatronics reported error status {status}{context}"
             )
 
+    def read_meter(self, meter):
+        meter.write("TR2")
+        # A read_power() retry could conceal a bad reading.
+        response = meter.readline(complete=True)
+        if not response.isascii() or "_" in response:
+            raise ValueError(f"Malformed reflected power: {response!r}")
+        value = float(response)
+        if not np.isfinite(value) or value in (-999.9, 9e40):
+            raise ValueError(f"Invalid reflected power: {response!r}")
+        self.check_meter(meter)
+        return value
+
     def run(self):
         source = meter = scope = connection = data = None
         scope_mode = self.settings["measurement"] == "Scope"
@@ -185,20 +199,41 @@ class ReflectionWorker(qt6c.QThread):
         rf_status = "not_connected"
         started = monotonic()
         try:
-            data = (
-                nddata(np.full(len(self.frequencies), np.nan), "frequency")
-                .setaxis("frequency", self.frequencies.copy())
-                .set_units("frequency", "Hz")
-                .set_units("mV" if scope_mode else "dBm")
-            )
-            if scope_mode:
-                data.name("detector_voltage")
-            else:
-                data.name(
-                    "source_power"
-                    if self.settings["rf_path"] == "Direct"
-                    else "reflection"
+            if self.calibration:
+                data = (
+                    nddata(
+                        np.full(
+                            (len(self.powers), len(self.frequencies), 3),
+                            np.nan,
+                        ),
+                        ["source_power", "frequency", "repeat"],
+                    )
+                    .setaxis("source_power", self.powers)
+                    .set_units("source_power", "dBm")
+                    .setaxis("repeat", np.arange(1, 4))
+                    .name(
+                        "detector_readings"
+                        if scope_mode
+                        else "reference_readings"
+                    )
                 )
+            else:
+                data = nddata(
+                    np.full(len(self.frequencies), np.nan), "frequency"
+                )
+                data.name(
+                    "detector_voltage"
+                    if scope_mode
+                    else (
+                        "source_power"
+                        if self.settings["rf_path"] == "Direct"
+                        else "reflection"
+                    )
+                )
+            data.setaxis("frequency", self.frequencies.copy())
+            data.set_units("frequency", "Hz").set_units(
+                "mV" if scope_mode else "dBm"
+            )
             data.set_prop("acq_params", self.settings.copy())
             data.set_prop(
                 "started_utc", datetime.now(timezone.utc).isoformat()
@@ -269,20 +304,25 @@ class ReflectionWorker(qt6c.QThread):
                     self.check_meter(meter, command)
             if self.cancel.is_set():
                 return
-            source.power = self.settings["power_dBm"]
-            data.set_prop("source_power_readback_dBm", source.power)
-            if not np.isclose(
-                data.get_prop("source_power_readback_dBm"),
-                self.settings["power_dBm"],
-                atol=0.05,
-                rtol=0,
-            ):
-                raise ValueError("Source power readback differs from request")
             # }}}
 
-            for index, frequency in enumerate(self.frequencies):
+            for level, index in np.ndindex(
+                len(self.powers), len(self.frequencies)
+            ):
                 if self.cancel.is_set():
                     break
+                if index == 0:
+                    source.power = self.powers[level]
+                    readback = source.power
+                    if not self.calibration:
+                        data.set_prop("source_power_readback_dBm", readback)
+                    if not np.isclose(
+                        readback, self.powers[level], atol=0.05, rtol=0
+                    ):
+                        raise ValueError(
+                            "Source power readback differs from request"
+                        )
+                frequency = self.frequencies[index]
                 source.freq = frequency
                 readback = source.freq
                 if (
@@ -294,61 +334,60 @@ class ReflectionWorker(qt6c.QThread):
                     meter.write(f"AE FR {frequency:.0f} HZ")
                 if self.cancel.is_set():
                     break
-                if index == 0:
+                if count == 0:
                     rf_status = "unconfirmed"
                     source.rf = True
                 if self.cancel.wait(self.settings["settling_ms"] / 1000):
                     break
-                if scope is not None:
-                    # Each capture starts and ends with acquisition stopped.
-                    trace = scope.waveform()
-                    if trace.get_prop("clipped"):
-                        raise ValueError(
-                            f"Scope waveform clipped at {frequency:g} Hz"
+                for repeat in range(3 if self.calibration else 1):
+                    if self.cancel.is_set():
+                        break
+                    if scope is not None:
+                        # Capture a fresh waveform after settling.
+                        trace = scope.waveform()
+                        if trace.get_prop("clipped"):
+                            raise ValueError(
+                                f"Scope waveform clipped at {frequency:g} Hz"
+                            )
+                        header = trace.get_prop("waveform_header")
+                        duration_ms = (
+                            1000
+                            * len(trace.data)
+                            * float(header["Sampling Period"])
                         )
-                    header = trace.get_prop("waveform_header")
-                    duration_ms = (
-                        1000
-                        * len(trace.data)
-                        * float(header["Sampling Period"])
-                    )
-                    if not np.allclose(
-                        [
-                            duration_ms,
-                            float(header["Vertical Scale"]),
-                            float(header["Vertical Position"]),
-                        ],
-                        [
-                            self.settings["observation_ms"],
-                            self.settings["volts_per_div"],
-                            self.settings["offset_V"],
-                        ],
-                        rtol=1e-4,
-                        atol=1e-9,
-                    ):
-                        raise ValueError(
-                            "Waveform settings differ from the requested sweep"
+                        if not np.allclose(
+                            [
+                                duration_ms,
+                                float(header["Vertical Scale"]),
+                                float(header["Vertical Position"]),
+                            ],
+                            [
+                                self.settings["observation_ms"],
+                                self.settings["volts_per_div"],
+                                self.settings["offset_V"],
+                            ],
+                            rtol=1e-4,
+                            atol=1e-9,
+                        ):
+                            raise ValueError(
+                                "Waveform settings differ from the "
+                                "requested sweep"
+                            )
+                        value = 1000 * trace.data.mean()
+                        if not np.isfinite(value):
+                            raise ValueError("Invalid detector voltage")
+                    else:
+                        value = self.read_meter(meter)
+                    if self.calibration:
+                        data.data[level, index, repeat] = value
+                        count += 1
+                        self.readings.emit(count)
+                    else:
+                        data.data[index] = value
+                        count += 1
+                        self.progress.emit(
+                            data["frequency", :count].C, len(data.data)
                         )
-                    value = 1000 * trace.data.mean()
-                    if not np.isfinite(value):
-                        raise ValueError("Invalid detector voltage")
-                else:
-                    meter.write("TR2")
-                    # A read_power() retry could conceal a bad reading.
-                    response = meter.readline(complete=True)
-                    if not response.isascii() or "_" in response:
-                        raise ValueError(
-                            f"Malformed reflected power: {response!r}"
-                        )
-                    value = float(response)
-                    if not np.isfinite(value) or value == -999.9:
-                        raise ValueError(
-                            f"Invalid reflected power: {response!r}"
-                        )
-                    self.check_meter(meter)
-                data.data[index] = value
-                count += 1
-                self.progress.emit(data["frequency", :count].C, len(data.data))
         except Exception as error:
             errors.append(
                 "\n".join([str(error)] + getattr(error, "__notes__", []))
@@ -382,18 +421,16 @@ class ReflectionWorker(qt6c.QThread):
                     errors.append(f"{name} cleanup failed: {error}")
             # }}}
             if data is not None:
-                data = data["frequency", :count].C
-                data.set_prop("complete", count == len(self.frequencies))
+                complete = count == data.data.size
+                if not self.calibration:
+                    data = data["frequency", :count].C
+                data.set_prop("complete", complete)
                 data.set_prop(
                     "status",
                     (
                         "error"
                         if errors
-                        else (
-                            "complete"
-                            if count == len(self.frequencies)
-                            else "canceled"
-                        )
+                        else ("complete" if complete else "canceled")
                     ),
                 )
                 data.set_prop("rf_status", rf_status)
@@ -405,3 +442,76 @@ class ReflectionWorker(qt6c.QThread):
             self.result.emit(data)
             if errors:
                 self.failed.emit("\n".join(errors))
+
+
+def reference_powers(start_dBm, stop_dBm, step_dB):
+    values = np.array([start_dBm, stop_dBm, step_dB]) * 10
+    if not np.all(np.isfinite(values)) or not np.allclose(
+        values, np.rint(values), rtol=0, atol=1e-8
+    ):
+        raise ValueError("Enter powers and step in increments of 0.1 dB.")
+    if not -50 <= start_dBm < stop_dBm <= POWER_LIMITS["Scope"]:
+        raise ValueError("Enter increasing powers within −50 to +17 dBm.")
+    if not 0.1 <= step_dB <= stop_dBm - start_dBm + 1e-8:
+        raise ValueError("Enter a positive step within the power span.")
+    first, last, step = np.rint(values).astype(int)
+    if (last - first) % step:
+        raise ValueError("The power step must land on the stop power.")
+    return np.arange(first, last + 1, step) / 10
+
+
+class CalibrationWorker(ReflectionWorker):
+    """Acquire three readings per cell of the direct-source grid."""
+
+    calibration = True
+    readings = qt6c.Signal(int)
+
+    def __init__(
+        self,
+        source,
+        start_dBm,
+        stop_dBm,
+        step_dB,
+        *,
+        reference=None,
+        **settings,
+    ):
+        scope = reference is not None
+        if scope:
+            identity = reference.get_prop("source_identification")
+            if (source.model, source.serial_number) != (
+                identity["model"],
+                identity["serial"],
+            ):
+                raise ValueError(
+                    "Source model or serial differs from the reference."
+                )
+        powers = reference_powers(start_dBm, stop_dBm, step_dB)
+        super().__init__(
+            source,
+            5e9,
+            9e9,
+            start_dBm,
+            rf_path="Direct",
+            measurement="Scope" if scope else "Gigatronics",
+            **settings,
+        )
+        if scope and not (
+            reference.get_prop("status") == "complete"
+            and np.array_equal(
+                reference.getaxis("frequency"), self.frequencies
+            )
+            and np.array_equal(reference.getaxis("source_power"), powers)
+        ):
+            raise ValueError(
+                "A complete reference on the same grid is required."
+            )
+        self.powers = powers
+        del self.settings["power_dBm"]
+        self.settings.update(
+            start_dBm=start_dBm,
+            stop_dBm=stop_dBm,
+            step_dB=step_dB,
+            repeats=3,
+            stage="detector_voltage" if scope else "gigatronics_reference",
+        )

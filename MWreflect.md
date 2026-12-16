@@ -36,8 +36,76 @@ errors end the sweep and retain completed points.
 
 The plot uses polarity-corrected mV. HDF5 stores the signed mean voltage
 in mV and the selected polarity with each trace. Source power is limited to
-**+17 dBm** for the detector and **+20 dBm** for Gigatronics. Detector
-calibration will be available in a later batch.
+**+17 dBm** for the detector and **+20 dBm** for Gigatronics.
+
+### HP 423A calibration measurements
+
+Under **GDS-3504 + HP 423A**, open **Calibrate Detector…** and choose
+**Gigatronics reference** under **Calibration stage**. With RF off,
+connect the source directly to the prepared 80401A at the cable endpoint
+where the detector will be substituted. This stage uses the Prologix and
+Gigatronics settings from `active.ini`. The scope can stay disconnected.
+
+Enter start power, stop power, and power step in 0.1 dB increments.
+Choose a step that reaches the stop power exactly. Both calibration stages
+share the +17 dBm ceiling. **Acquire Reference** sweeps 5–9 GHz at each
+power, from lowest to highest. At each frequency the worker applies sensor
+frequency correction, waits the selected settling time, and triggers three
+fresh readings. Use the power and frequency indices to inspect each triplet.
+
+**Save Reference…** writes three HDF5 nodes:
+
+| Node | Contents |
+| --- | --- |
+| `reference_readings` | Individual dBm readings by requested source power (dBm), frequency (Hz), and repeat (1–3) |
+| `reference_mean` | Arithmetic mean of the three powers in mW, converted back to dBm |
+| `reference_scatter` | Sample standard deviation of the three powers in mW |
+
+**Stop** preserves readings acquired so far. Missing repeats and statistics
+for incomplete triplets are stored as NaN. **Load Reference…** restores the
+measured grid for inspection without connecting to instruments. Only a
+complete saved reference enables **Acquire Detector**.
+
+Select **Scope — HP 423A detector**. With RF off, replace the Gigatronics
+sensor with the detector at the same RF cable endpoint and connect the
+detector output to the scope. Click **Acquire Detector** to replay the saved
+grid. The source model and serial must match. Each cell records three fresh
+waveform means with the scope settings selected in the main window.
+**Save Paired Data…** writes both stages to HDF5. The detector readings,
+mean, and sample standard deviation are in mV. Clipping ends the sweep
+and preserves the readings acquired before it.
+
+Use **Close**, **Esc**, or the window close control to return to MWreflect.
+During acquisition, closing requests Stop and waits for instrument cleanup.
+Reopening the dialog restores the measurements held in memory.
+
+### Review and save the detector calibration
+
+Open **Calibrate Detector… → Review Curves…** after acquiring both stages.
+To review a previous run, choose **Open Data…** and select its paired HDF5
+file or a saved calibration. Select a frequency index to see the measured
+reference power in mW versus polarity-corrected detector voltage in mV.
+Horizontal and vertical error bars show one sample SD across the three
+repeats. The plot title gives the frequency in GHz.
+
+Each usable curve must increase in both power and polarity-corrected
+voltage as requested source power increases. If either mean reverses or
+ties, or the measured repeat ranges of adjacent power levels overlap or
+touch on either axis, the entire frequency is flagged. Its points remain
+visible. The status line reports the reason and the usable frequency count.
+
+Enter the physical HP 423A serial number or a stable bench label and click
+**Save Calibration…**. The version 1 HDF5 file contains both raw stages with
+their instrument and scope settings, the measured voltage and mW knots with
+sample SDs, and the valid voltage interval and status at every frequency.
+At least one frequency must be usable to save a calibration.
+
+Conversion accepts signed detector mV. At a measured frequency it
+interpolates mW between neighboring voltage knots. Between frequencies it
+first evaluates both bracketing curves at the same voltage, then
+interpolates their mW values in frequency and converts the result to dBm.
+A query outside either voltage interval, across a rejected curve, or
+outside the frequency grid returns NaN.
 
 ## Installation without SpinCore
 

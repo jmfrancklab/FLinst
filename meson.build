@@ -96,6 +96,8 @@ py.install_sources(files([
     'Instruments/microwave_tuning_gui.py',
     'Instruments/microwave_reflection_gui.py',
     'Instruments/microwave_reflection_worker.py',
+    'Instruments/mwreflect_calibration.py',
+    'Instruments/mwreflect_curve.py',
     'Instruments/mwreflect_connection.py',
     'Instruments/minicircuits_ssg.py',
     'Instruments/just_quit.py',

@@ -32,7 +32,8 @@ class PreviewMeter:
 
 def preview_power():
     loss = 0
-    if source.rf_path != "Direct":
+    calibrating = window.calibration and window.calibration.isVisible()
+    if source.rf_path != "Direct" and not calibrating:
         loss = 18 / (1 + ((source.freq - 7.5e9) / 75e6) ** 2)
     return source.power - loss
 

@@ -193,7 +193,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertIn("gds_port", self.window.settings_error)
         self.assertFalse(self.window.draw_button.isEnabled())
         self.assertFalse(self.window.repeat_button.isEnabled())
-        self.assertFalse(self.window.calibration_button.isEnabled())
+        self.assertTrue(self.window.calibration_button.isEnabled())
         self.assertEqual(self.window.scope_channel.currentText(), "CH1")
         self.assertEqual(self.window.scope_scale.currentData(), 0.01)
         self.assertEqual(self.window.scope_observation.currentData(), 10)
@@ -208,6 +208,348 @@ class TestReflectionGUI(unittest.TestCase):
         self.window.measurement_combo.setCurrentIndex(0)
         self.window.textbox_power.setText("20")
         self.assertTrue(self.window.draw_button.isEnabled())
+
+    def open_reference(self):
+        self.window.measurement_combo.setCurrentIndex(1)
+        self.window.calibration_button.click()
+        dialog = self.window.calibration
+        self.assertTrue(dialog.isVisible())
+        self.assertFalse(self.bench.events)
+        self.bench.source.get_power.side_effect = (
+            lambda: self.bench.source.set_power.call_args.args[0]
+        )
+        dialog.points.setValue(3)
+        dialog.settling.setValue(0)
+        dialog.start_power.setText("-10")
+        dialog.stop_power.setText("-9")
+        dialog.step.setText("1")
+        return dialog
+
+    def test_reference_grid_three_triggers_linear_mean_and_reload(self):
+        dialog = self.open_reference()
+        self.bench.powers = iter(["-10", "-20", "-30"] * 6)
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        raw = dialog.raw
+        self.assertEqual(raw.get_prop("status"), "complete")
+        self.assertIsNone(dialog.reference_path)
+        self.assertEqual(raw.get_prop("rf_status"), "off")
+        self.assertEqual(
+            raw.get_prop("meter_identification"), self.bench.identification
+        )
+        self.assertEqual(
+            raw.get_prop("source_identification")["serial"], "123"
+        )
+        np.testing.assert_equal(raw.data.shape, (2, 3, 3))
+        np.testing.assert_equal(raw.getaxis("source_power"), [-10, -9])
+        np.testing.assert_equal(raw.getaxis("frequency"), [5e9, 7e9, 9e9])
+        np.testing.assert_equal(raw.getaxis("repeat"), [1, 2, 3])
+        mean = 10 * np.log10((0.1 + 0.01 + 0.001) / 3)
+        sd = np.std([0.1, 0.01, 0.001], ddof=1)
+        np.testing.assert_allclose(dialog.mean.data, mean)
+        np.testing.assert_allclose(dialog.scatter.data, sd)
+        events = [
+            e
+            for e in self.bench.events
+            if e[0] in ("power", "frequency")
+            or e == ("write", "TR2")
+            or (e[0] == "write" and e[1].startswith("AE FR"))
+        ]
+        expected = []
+        for power in (-10, -9):
+            expected.append(("power", power))
+            for freq in (5e9, 7e9, 9e9):
+                expected.extend(
+                    [("frequency", freq), ("write", f"AE FR {freq:.0f} HZ")]
+                    + [("write", "TR2")] * 3
+                )
+        self.assertEqual(events, expected)
+        self.assertEqual(self.bench.events.count(("tcp.open",)), 1)
+        self.assertFalse(self.window.traces)
+        destination = pathlib.Path(self.directory.name) / "reference.h5"
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getSaveFileName",
+            return_value=(str(destination), ""),
+        ):
+            dialog.save_button.click()
+        self.assertEqual(dialog.reference_path, destination)
+        for original in (raw, dialog.mean, dialog.scatter):
+            loaded = nddata_hdf5(
+                f"{destination.name}/{original.name()}",
+                directory=self.directory.name,
+            )
+            self.assertEqual(loaded.get_units(), original.get_units())
+            self.assertEqual(
+                loaded.get_prop("started_utc"), raw.get_prop("started_utc")
+            )
+            np.testing.assert_array_equal(loaded.data, original.data)
+        dialog.points.setValue(21)
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getOpenFileName",
+            return_value=(str(destination), ""),
+        ):
+            dialog.load_button.click()
+        self.assertIn("Loaded complete", dialog.status.text())
+        self.assertEqual(dialog.points.value(), 3)
+        for axis in raw.dimlabels:
+            np.testing.assert_array_equal(
+                dialog.raw.getaxis(axis), raw.getaxis(axis)
+            )
+
+    def test_invalid_reference_file_preserves_the_current_reference(self):
+        dialog = self.open_reference()
+        self.bench.powers = iter(["-10"] * 18)
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        path = pathlib.Path(self.directory.name) / "reference.h5"
+        with mock.patch.object(self.window, "output_path", return_value=path):
+            dialog.save_button.click()
+        original = dialog.raw
+        broken = original.C.setaxis("frequency", [5e9, 6e9, 9e9])
+        broken.hdf5_write("invalid.h5", directory=self.directory.name)
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getOpenFileName",
+            return_value=(str(path.with_name("invalid.h5")), ""),
+        ):
+            dialog.load_button.click()
+        self.assertEqual(dialog.reference_path, path)
+        self.assertIs(dialog.raw, original)
+        qt6w.QMessageBox.warning.assert_called_once()
+        before = path.read_bytes()
+        with (
+            mock.patch.object(self.window, "output_path", return_value=path),
+            mock.patch.object(
+                dialog.scatter, "hdf5_write", side_effect=OSError("disk full")
+            ),
+        ):
+            dialog.save_button.click()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_reference_partial_triplet_cancel_failure_save_and_reload(self):
+        dialog = self.open_reference()
+        path = pathlib.Path(self.directory.name) / "partial.h5"
+        for error in (False, True):
+            with self.subTest(error=error):
+                self.bench.powers = iter(["-15", "-999.9"])
+                self.bench.hook = (
+                    None
+                    if error
+                    else lambda event: (
+                        dialog.worker.stop()
+                        if event == ("read", "TR2")
+                        else None
+                    )
+                )
+                dialog.start_button.click()
+                self.wait_until(lambda: dialog.worker is None)
+                status = "error" if error else "canceled"
+                self.assertEqual(dialog.raw.get_prop("status"), status)
+                self.assertFalse(dialog.raw.get_prop("complete"))
+                self.assertIsNone(dialog.reference_path)
+                self.assertEqual(dialog.raw.get_prop("rf_status"), "off")
+                self.assertEqual(np.isfinite(dialog.raw.data).sum(), 1)
+                self.assertIn("-15, —, —", dialog.values.text())
+                self.assertTrue(np.isnan(dialog.mean.data).all())
+                with mock.patch.object(
+                    self.window, "output_path", return_value=path
+                ):
+                    dialog.save_button.click()
+                with mock.patch.object(
+                    qt6w.QFileDialog,
+                    "getOpenFileName",
+                    return_value=(str(path), ""),
+                ):
+                    dialog.load_button.click()
+                self.assertIn(f"Loaded {status}", dialog.status.text())
+                self.assertIsNone(dialog.reference_path)
+
+    def test_reference_close_waits_for_rf_off_and_preserves_cleanup_error(
+        self,
+    ):
+        for fail in (True, False):
+            with self.subTest(fail=fail):
+                self.bench.events.clear()
+                self.bench.failures.clear()
+                dialog = self.open_reference()
+                self.bench.powers = iter(["-10"])
+                gate = threading.Event()
+
+                def hold_read(event):
+                    if event == ("read", "TR2"):
+                        gate.wait(3)
+
+                self.bench.hook = hold_read
+                if fail:
+                    self.bench.failures[("rf", False)] = OSError(
+                        "RF-off failed"
+                    )
+                dialog.start_button.click()
+                self.wait_until(lambda: ("read", "TR2") in self.bench.events)
+                self.window.close()
+                self.assertTrue(self.window.isVisible())
+                gate.set()
+                self.wait_until(lambda: dialog.worker is None)
+                self.assertEqual(self.window.isVisible(), fail)
+                self.assertEqual(dialog.isVisible(), fail)
+                self.assertIn(("rf", False), self.bench.events)
+                if fail:
+                    self.assertIn("RF-off failed", dialog.status.text())
+                    self.assertIsNone(dialog.reference_path)
+                    dialog.close()
+
+    def test_calibration_window_dismisses_and_reopens(self):
+        dialog = self.open_reference()
+        box = dialog.findChild(qt6w.QDialogButtonBox)
+        for close in (
+            box.button(qt6w.QDialogButtonBox.Close).click,
+            lambda: QTest.keyClick(dialog, gui.qt6c.Qt.Key_Escape),
+            dialog.close,
+        ):
+            close()
+            self.assertFalse(dialog.isVisible())
+            self.assertTrue(self.window.isVisible())
+            self.assertIsNone(app.activeModalWidget())
+            self.window.calibration_button.click()
+            self.assertTrue(dialog.isVisible())
+        self.assertFalse(self.bench.events)
+
+    def test_calibration_close_button_waits_for_active_read(self):
+        dialog = self.open_reference()
+        self.bench.hook = self.pause_second_read
+        dialog.start_button.click()
+        self.wait_until(lambda: self.bench.events.count(("read", "TR2")) == 2)
+        box = dialog.findChild(qt6w.QDialogButtonBox)
+        box.button(qt6w.QDialogButtonBox.Close).click()
+        self.assertTrue(dialog.isVisible())
+        self.gate.set()
+        self.wait_until(lambda: not dialog.isVisible())
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(dialog.raw.get_prop("status"), "canceled")
+        self.assertEqual(dialog.raw.get_prop("rf_status"), "off")
+        self.assertIsNone(app.activeModalWidget())
+
+    def test_scope_calibration_requires_saved_reference_and_pairs_readings(
+        self,
+    ):
+        dialog = self.open_reference()
+        scope = self.bench.scope_fixture()
+        self.enterContext(mock.patch.object(gui, "GDS_IP", "mock"))
+        self.enterContext(mock.patch.object(gui, "GDS_PORT", 1234))
+        dialog.stage.setCurrentIndex(1)
+        self.assertFalse(dialog.start_button.isEnabled())
+        dialog.stage.setCurrentIndex(0)
+        self.bench.powers = iter(["-10"] * 18)
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        reference = dialog.raw
+        dialog.stage.setCurrentIndex(1)
+        self.assertFalse(dialog.start_button.isEnabled())
+        dialog.stage.setCurrentIndex(0)
+        path = pathlib.Path(self.directory.name) / "reference.h5"
+        with mock.patch.object(self.window, "output_path", return_value=path):
+            dialog.save_button.click()
+        dialog.stage.setCurrentIndex(1)
+        self.assertFalse(dialog.step.isEnabled())
+        self.assertTrue(dialog.start_button.isEnabled())
+        with mock.patch.object(self.bench.source, "serial_number", "wrong"):
+            dialog.start_button.click()
+        self.assertIsNone(dialog.worker)
+        self.assertIn("serial", dialog.status.text())
+        scope.configure.assert_not_called()
+        self.bench.powers = iter(["-1", "-2", "-3"] * 6)
+        dialog.start_button.click()
+        self.assertFalse(dialog.stage.isEnabled())
+        self.wait_until(lambda: dialog.worker is None)
+        self.assertEqual(dialog.raw.get_prop("status"), "complete")
+        self.assertEqual(dialog.raw.get_prop("rf_status"), "off")
+        self.assertEqual(scope.waveform.call_count, 18)
+        scope.configure.assert_called_once_with(0.01, 0, 0.001)
+        np.testing.assert_allclose(dialog.mean.data, -2)
+        np.testing.assert_allclose(dialog.scatter.data, 1)
+        for axis in reference.dimlabels:
+            np.testing.assert_equal(
+                reference.getaxis(axis), dialog.raw.getaxis(axis)
+            )
+        self.assertIn("Readings -1, -2, -3 mV", dialog.values.text())
+        path = path.with_name("paired.h5")
+        with mock.patch.object(self.window, "output_path", return_value=path):
+            dialog.save_button.click()
+        for data in (
+            *dialog.records["reference"],
+            *dialog.records["detector"],
+        ):
+            saved = nddata_hdf5(
+                f"{path.name}/{data.name()}", directory=self.directory.name
+            )
+            np.testing.assert_array_equal(saved.data, data.data)
+            self.assertEqual(saved.get_units(), data.get_units())
+        # All three reference powers read the same value in this fixture.
+        # The review must expose the rejected frequency and allow closing.
+        observed = []
+
+        def inspect_review():
+            review = app.activeModalWidget()
+            try:
+                review.frequency.setValue(2)
+                review.identity.setText("Test detector")
+                observed.append(
+                    (
+                        review.axes.get_title(),
+                        review.status.text(),
+                        review.save_button.isEnabled(),
+                    )
+                )
+            finally:
+                review.reject()
+
+        gui.qt6c.QTimer.singleShot(0, inspect_review)
+        dialog.review_button.click()
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0][0], "7 GHz")
+        self.assertIn("Rejected: Reference power", observed[0][1])
+        self.assertFalse(observed[0][2])
+        self.assertTrue(dialog.isVisible())
+        dialog.stage.setCurrentIndex(0)
+        self.assertIs(dialog.raw, reference)
+        dialog.stage.setCurrentIndex(1)
+        self.bench.powers = iter(["-1", "-2", "-3"])
+        capture = scope.waveform.side_effect
+
+        def clip():
+            waveform = capture()
+            waveform.set_prop("clipped", scope.waveform.call_count == 20)
+            return waveform
+
+        scope.waveform.side_effect = clip
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        self.assertEqual(np.isfinite(dialog.raw.data).sum(), 1)
+        self.assertEqual(dialog.raw.get_prop("rf_status"), "off")
+        self.assertIn("clipped", dialog.status.text())
+        self.assertIs(dialog.records["reference"][0], reference)
+
+    def test_reference_invalid_settings_open_no_measurement_connection(self):
+        dialog = self.open_reference()
+        for start, stop, step in [
+            ("", "", ""),
+            ("-10", "17.1", "1"),
+            ("-10", "-11", "1"),
+            ("-10", "-9", "0.3"),
+            ("-10", "-9", "0.05"),
+            ("-10", "-9", "0"),
+            ("-10", "-9", "nan"),
+        ]:
+            with self.subTest(start=start, stop=stop, step=step):
+                dialog.start_power.setText(start)
+                dialog.stop_power.setText(stop)
+                dialog.step.setText(step)
+                dialog.start_button.click()
+                self.assertIsNone(dialog.worker)
+                self.assertIn("Cannot start", dialog.status.text())
+                self.assertFalse(self.bench.events)
 
     def test_scope_plot_and_hdf5_preserve_the_measured_sign(self):
         self.bench.scope_fixture()
