@@ -15,6 +15,11 @@ import PySide6.QtGui as qt6g
 import matplotlib.backends.backend_qtagg as mqt6ag
 from matplotlib.figure import Figure
 from matplotlib.ticker import AutoLocator
+from Instruments.microwave_reflection_worker import (
+    RF_PATHS,
+    POWER_LIMITS,
+    validate_sweep,
+)
 
 # {{{ Read connections from the working directory, as MWtune does, without
 #     importing SpinCore. Missing settings leave acquisition disabled.
@@ -86,22 +91,63 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.create_menu()
         self.create_main_frame()
         self.create_status_bar()
+        self.on_setup_change()
+        self.measurement_combo.setFocus()
+
+    @property
+    def settings_error(self):
+        if self.rf_path_combo.currentData() is None:
+            return "Select a circulator or direct source measurement."
+        if not self.textbox_power.hasAcceptableInput():
+            maximum = POWER_LIMITS[self.measurement_combo.currentData()]
+            return f"Enter source power within -50 to +{maximum} dBm."
+        if not all(
+            w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
+        ):
+            return "Enter frequency limits within 5–9 GHz."
+        try:
+            validate_sweep(
+                float(self.textbox1.text()) * 1e9,
+                float(self.textbox2.text()) * 1e9,
+                float(self.textbox_power.text()),
+                self.rf_path_combo.currentData(),
+                self.measurement_combo.currentData(),
+            )
+        except ValueError as error:
+            return str(error)
+        if self.measurement_combo.currentData() == "Scope":
+            return "Scope acquisition is not available yet."
+        if not PROLOGIX_IP or GIGATRONICS_ADDRESS is None:
+            return "Set Prologix IP and GPIB address in active.ini."
+        return ""
+
+    def on_setup_change(self):
+        scope = self.measurement_combo.currentData() == "Scope"
+        self.scope_box.setVisible(scope)
+        maximum = POWER_LIMITS[self.measurement_combo.currentData()]
+        self.textbox_power.validator().setTop(maximum)
+        self.textbox_power.setToolTip(
+            f"Allowed: -50 to +{maximum} dBm. "
+            "Rounded to the nearest 0.1 dBm. Choose a suitable bench power."
+        )
+        rf_path = self.rf_path_combo.currentData()
+        if rf_path is None:
+            self.band_label.setText("Select an RF path before acquisition.")
+        else:
+            lower, upper = RF_PATHS[rf_path]
+            label = "Source" if rf_path == "Direct" else "Circulator"
+            self.band_label.setText(
+                f"{label} band: {lower / 1e9:g}–{upper / 1e9:g} GHz; "
+                f"allowed sweep: {max(5, lower / 1e9):g}–"
+                f"{min(9, upper / 1e9):g} GHz."
+            )
         self.regen_plots()
-        self.update_controls()
-        self.textbox1.setFocus()
+        self.on_textchange()
 
     def on_textchange(self):
         self.on_sampling_edit()
         self.update_controls()
-        if (
-            self.textbox_power.text()
-            and not self.textbox_power.hasAcceptableInput()
-        ):
-            self.status_text.setText(
-                "Source power must be between -50 and +20 dBm; "
-                "values above +22 dBm are prohibited."
-            )
-            return
+        self.status_text.setText(self.settings_error or "Ready to acquire.")
         # Only change the displayed limits when both entries are valid.
         if not all(
             w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
@@ -110,11 +156,11 @@ class ReflectionWindow(qt6w.QMainWindow):
         lower = float(self.textbox1.text())
         upper = float(self.textbox2.text())
         if lower >= upper:
-            self.status_text.setText(
-                "Start frequency must be less than stop frequency."
-            )
             return
-        if not self.traces and self.worker is None:
+        if (
+            not any(len(line.get_xdata()) for line in self.trace_lines)
+            and self.worker is None
+        ):
             self.axes.set_xlim(lower, upper)
             self.canvas.draw_idle()
 
@@ -156,10 +202,9 @@ class ReflectionWindow(qt6w.QMainWindow):
         valid_range = all(
             w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
         ) and float(self.textbox1.text()) < float(self.textbox2.text())
-        valid = valid_range and self.textbox_power.hasAcceptableInput()
-        configured = bool(PROLOGIX_IP) and GIGATRONICS_ADDRESS is not None
-        self.draw_button.setEnabled(valid and configured and not busy)
-        self.repeat_button.setEnabled(valid and configured and not busy)
+        valid = not self.settings_error
+        self.draw_button.setEnabled(valid and not busy)
+        self.repeat_button.setEnabled(valid and not busy)
         for control in [
             self.save_data_button,
             self.save_plot_button,
@@ -180,6 +225,8 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.spinbox_settling,
             self.mpl_toolbar,
             self.canvas,
+            self.measurement_combo,
+            self.rf_path_combo,
         ]:
             w.setEnabled(not busy)
         self.spinbox_step.setEnabled(valid_range and not busy)
@@ -268,8 +315,8 @@ class ReflectionWindow(qt6w.QMainWindow):
             return
         try:
             self.on_power_edit()
-            if not self.textbox_power.hasAcceptableInput():
-                raise ValueError("Source power must be -50 to +20 dBm")
+            if self.settings_error:
+                raise ValueError(self.settings_error)
             from Instruments.microwave_reflection_worker import (
                 ReflectionWorker,
             )
@@ -279,6 +326,8 @@ class ReflectionWindow(qt6w.QMainWindow):
                 float(self.textbox1.text()) * 1e9,
                 float(self.textbox2.text()) * 1e9,
                 float(self.textbox_power.text()),
+                rf_path=self.rf_path_combo.currentData(),
+                measurement=self.measurement_combo.currentData(),
                 prologix_ip=PROLOGIX_IP,
                 prologix_port=PROLOGIX_PORT,
                 gpib_address=GIGATRONICS_ADDRESS,
@@ -336,8 +385,6 @@ class ReflectionWindow(qt6w.QMainWindow):
     def set_trace(self, data):
         # Keep at most six traces, including the current partial sweep.
         if data is not None and len(data.data):
-            if not self.traces:
-                self.axes.yaxis.set_major_locator(AutoLocator())
             if self.traces and self.traces[-1] is self.data:
                 self.traces[-1] = data
             else:
@@ -414,28 +461,41 @@ class ReflectionWindow(qt6w.QMainWindow):
         event.accept()
 
     def regen_plots(self):
+        rf_path = self.rf_path_combo.currentData()
+        measurement = self.measurement_combo.currentData()
+        traces = [
+            data
+            for data in self.traces
+            if data.get_prop("acq_params")["rf_path"] == rf_path
+            and data.get_prop("acq_params")["measurement"] == measurement
+        ]
+        label = "Reflected power / dBm"
+        if measurement == "Scope":
+            label = "Detector voltage / mV"
+        elif rf_path == "Direct":
+            label = "Source power / dBm"
+        self.axes.set_ylabel(label, color="white")
         self.axes.grid(self.grid_cb.isChecked())
         self.minimum_marker.set_data([], [])
         self.minimum_text.set_text("")
-        for line in self.trace_lines[
-            : len(self.trace_lines) - len(self.traces)
-        ]:
+        for line in self.trace_lines[: len(self.trace_lines) - len(traces)]:
             line.set_data([], [])
-        if self.traces:
-            lower = min(d.getaxis("frequency")[0] for d in self.traces) / 1e9
-            upper = max(d.getaxis("frequency")[-1] for d in self.traces) / 1e9
+        if traces:
+            self.axes.yaxis.set_major_locator(AutoLocator())
+            lower = min(d.getaxis("frequency")[0] for d in traces) / 1e9
+            upper = max(d.getaxis("frequency")[-1] for d in traces) / 1e9
             if self.worker is not None:
                 lower = min(lower, self.worker.settings["start_Hz"] / 1e9)
                 upper = max(upper, self.worker.settings["stop_Hz"] / 1e9)
             if lower < upper:
                 self.axes.set_xlim(lower, upper)
-            for index, data in enumerate(self.traces):
-                line = self.trace_lines[index - len(self.traces)]
+            for index, data in enumerate(traces):
+                line = self.trace_lines[index - len(traces)]
                 line.set_data(data.getaxis("frequency") / 1e9, data.data)
                 line.set_alpha(
                     1
-                    if index == len(self.traces) - 1
-                    else 0.5 * (index + 1) / len(self.traces)
+                    if index == len(traces) - 1
+                    else 0.5 * (index + 1) / len(traces)
                 )
                 line.set_linestyle(
                     "--"
@@ -444,7 +504,9 @@ class ReflectionWindow(qt6w.QMainWindow):
                 )
             self.axes.relim()
             self.axes.autoscale_view(scalex=False)
-            for data in reversed(self.traces):
+            for data in reversed(traces):
+                if rf_path == "Direct":
+                    break
                 if data.get_prop("status") != "complete":
                     continue
                 frequency = data.getaxis("frequency") / 1e9
@@ -461,6 +523,7 @@ class ReflectionWindow(qt6w.QMainWindow):
                 break
         else:
             self.axes.set_yticks([])
+            self.axes.set_ylim(0, 1, auto=True)
         self.canvas.draw_idle()
 
     def create_main_frame(self):
@@ -504,6 +567,86 @@ class ReflectionWindow(qt6w.QMainWindow):
                 action.setToolTip("Save the displayed figure as PNG.")
         # }}}
 
+        # {{{ Select the measurement device and the physical RF path.
+        setup_box = qt6w.QGroupBox("Measurement setup")
+        setup_grid = qt6w.QGridLayout(setup_box)
+        self.measurement_combo = qt6w.QComboBox()
+        self.measurement_combo.addItem(
+            "Gigatronics 8541C/80401A", "Gigatronics"
+        )
+        self.measurement_combo.addItem("GDS-3504 + HP 423A", "Scope")
+        self.rf_path_combo = qt6w.QComboBox()
+        self.rf_path_combo.addItem("Select RF path…", None)
+        for name, (lower, upper) in RF_PATHS.items():
+            self.rf_path_combo.addItem(
+                (
+                    "Direct Source Measurement -- Without circulator"
+                    if name == "Direct"
+                    else f"{name} ({lower / 1e9:g}–{upper / 1e9:g} GHz)"
+                ),
+                name,
+            )
+        self.band_label = qt6w.QLabel()
+        self.band_label.setWordWrap(True)
+        setup_grid.addWidget(qt6w.QLabel("Measurement device"), 0, 0)
+        setup_grid.addWidget(self.measurement_combo, 0, 1)
+        setup_grid.addWidget(qt6w.QLabel("RF path"), 0, 2)
+        setup_grid.addWidget(self.rf_path_combo, 0, 3)
+        setup_grid.addWidget(self.band_label, 1, 0, 1, 4)
+        for combo in [self.measurement_combo, self.rf_path_combo]:
+            combo.currentIndexChanged.connect(self.on_setup_change)
+        # }}}
+
+        # {{{ Preview scope settings; acquisition is enabled in a later batch.
+        self.scope_box = qt6w.QGroupBox("Oscilloscope")
+        scope_grid = qt6w.QGridLayout(self.scope_box)
+        self.scope_channel = qt6w.QComboBox()
+        self.scope_channel.addItems([f"CH{n}" for n in range(1, 5)])
+        self.scope_scale = qt6w.QComboBox()
+        for value in [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5]:
+            self.scope_scale.addItem(f"{value:g} V/div", value)
+        self.scope_scale.setCurrentIndex(2)
+        self.scope_offset = qt6w.QDoubleSpinBox()
+        self.scope_offset.setRange(-0.5, 0.5)
+        self.scope_offset.setDecimals(3)
+        self.scope_offset.setSuffix(" V")
+        self.scope_observation = qt6w.QDoubleSpinBox()
+        self.scope_observation.setRange(1, 1000)
+        self.scope_observation.setValue(10)
+        self.scope_observation.setSuffix(" ms")
+        self.scope_polarity = qt6w.QComboBox()
+        self.scope_polarity.addItems(["Negative", "Positive (Option 003)"])
+        self.calibration_button = qt6w.QPushButton("Calibrate Detector…")
+        self.calibration_button.setEnabled(False)
+        self.calibration_button.setToolTip(
+            "Detector calibration is not available yet."
+        )
+        for index, (label, control) in enumerate(
+            [
+                ("Channel", self.scope_channel),
+                ("Voltage scale", self.scope_scale),
+                ("Vertical offset", self.scope_offset),
+                ("Observation time", self.scope_observation),
+                ("Detector polarity", self.scope_polarity),
+            ]
+        ):
+            row, column = divmod(index, 3)
+            scope_grid.addWidget(qt6w.QLabel(label), row, 2 * column)
+            scope_grid.addWidget(control, row, 2 * column + 1)
+            control.setEnabled(False)
+        scope_grid.addWidget(self.calibration_button, 1, 4, 1, 2)
+        scope_grid.addWidget(
+            qt6w.QLabel(
+                "1 MΩ · DC coupling · 1× · inversion off · 20 MHz bandwidth · "
+                "normal acquisition. Scope acquisition is not available yet."
+            ),
+            2,
+            0,
+            1,
+            6,
+        )
+        # }}}
+
         # {{{ Display connection settings without editable controls.
         connection_box = qt6w.QGroupBox("Connections")
         connection_form = qt6w.QFormLayout(connection_box)
@@ -539,10 +682,6 @@ class ReflectionWindow(qt6w.QMainWindow):
         for w in [self.textbox1, self.textbox2, self.textbox_power]:
             w.textChanged.connect(self.on_textchange)
         self.textbox_power.editingFinished.connect(self.on_power_edit)
-        self.textbox_power.setToolTip(
-            "Allowed: -50 to +20 dBm (below the requested +22 dBm ceiling). "
-            "Rounded to the nearest 0.1 dBm. Choose a suitable bench power."
-        )
         # }}}
 
         # {{{ Sampling controls and MWtune's grid checkbox.
@@ -625,12 +764,16 @@ class ReflectionWindow(qt6w.QMainWindow):
         vbox = qt6w.QVBoxLayout()
         vbox.addWidget(self.canvas, 1)
         vbox.addWidget(self.mpl_toolbar)
+        vbox.addWidget(setup_box)
+        vbox.addWidget(self.scope_box)
         vbox.addLayout(hbox)
         self.main_frame.setLayout(vbox)
         self.setCentralWidget(self.main_frame)
         # }}}
 
         tab_order = [
+            self.measurement_combo,
+            self.rf_path_combo,
             self.textbox1,
             self.textbox2,
             self.textbox_power,
@@ -649,11 +792,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             qt6w.QWidget.setTabOrder(first, second)
 
     def create_status_bar(self):
-        self.status_text = qt6w.QLabel(
-            "Enter frequency limits and power to acquire."
-            if PROLOGIX_IP and GIGATRONICS_ADDRESS is not None
-            else "Set Prologix IP and GPIB address in active.ini."
-        )
+        self.status_text = qt6w.QLabel()
         self.status_text.setWordWrap(True)
         self.statusBar().addWidget(self.status_text, 1)
         self.elapsed_text = qt6w.QLabel("Sweep: —")

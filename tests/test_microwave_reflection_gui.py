@@ -74,6 +74,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertTrue(predicate())
 
     def enter_settings(self):
+        self.window.rf_path_combo.setCurrentIndex(1)
         self.window.textbox1.setText("5")
         self.window.textbox2.setText("7")
         self.window.textbox_power.setText("-10")
@@ -88,8 +89,10 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertFalse(self.bench.events)
         self.assertFalse(self.window.draw_button.isEnabled())
         self.assertFalse(self.window.stop_button.isEnabled())
-        self.assertEqual(len(self.window.findChildren(qt6w.QLineEdit)), 6)
-        # Three sweep fields and three spinbox editors; no connection entry.
+        self.assertEqual(len(self.window.findChildren(qt6w.QLineEdit)), 8)
+        # Sweep and scope fields only; no editable connection entries.
+        self.assertIsNone(self.window.rf_path_combo.currentData())
+        self.assertFalse(self.window.scope_box.isVisible())
         self.assertEqual(self.window.spinbox_points.value(), 101)
         self.assertEqual(self.window.spinbox_settling.value(), 10)
         self.assertEqual(self.window.axes.get_xlabel(), "Frequency / GHz")
@@ -97,12 +100,25 @@ class TestReflectionGUI(unittest.TestCase):
             self.window.axes.get_ylabel(), "Reflected power / dBm"
         )
         self.assertEqual(self.window.axes.xaxis.label.get_color(), "white")
+        self.window.measurement_combo.setFocus()
+        for control in [
+            self.window.rf_path_combo,
+            self.window.textbox1,
+            self.window.textbox2,
+            self.window.textbox_power,
+        ]:
+            QTest.keyClick(app.focusWidget(), gui.qt6c.Qt.Key_Tab)
+            self.assertIs(app.focusWidget(), control)
 
     def test_explicit_range_power_and_connections_are_required(self):
         self.window.textbox1.setText("5")
         self.window.textbox2.setText("7")
         self.assertFalse(self.window.draw_button.isEnabled())
         self.window.textbox_power.setText("-10")
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.window.on_recapture()
+        self.assertFalse(self.bench.events)
+        self.window.rf_path_combo.setCurrentIndex(1)
         self.assertTrue(self.window.draw_button.isEnabled())
         self.assertTrue(self.window.repeat_button.isEnabled())
         self.window.textbox2.setText("5")
@@ -130,6 +146,107 @@ class TestReflectionGUI(unittest.TestCase):
         self.window.textbox_power.setText("20")
         self.assertTrue(self.window.draw_button.isEnabled())
 
+    def test_path_switch_preserves_limits_and_blocks_invalid_sweeps(self):
+        self.enter_settings()
+        for index, lower, upper in [(1, 5, 8), (2, 7, 9), (3, 5, 9)]:
+            with self.subTest(index=index):
+                self.window.rf_path_combo.setCurrentIndex(index)
+                self.window.textbox1.setText(str(lower))
+                self.window.textbox2.setText(str(upper))
+                self.assertTrue(self.window.draw_button.isEnabled())
+                self.assertIn(
+                    f"allowed sweep: {lower}–{upper} GHz",
+                    self.window.band_label.text(),
+                )
+                self.window.textbox2.setText(f"{upper + 1e-9:.9f}")
+                self.assertFalse(self.window.draw_button.isEnabled())
+                self.window.on_recapture()
+                self.assertIsNone(self.window.worker)
+        self.window.rf_path_combo.setCurrentIndex(2)
+        self.assertEqual(self.window.textbox1.text(), "5")
+        self.assertEqual(self.window.textbox2.text(), "9.000000001")
+        self.window.textbox2.setText("9")
+        self.assertIn("7–9 GHz", self.window.settings_error)
+        self.assertFalse(self.window.repeat_button.isEnabled())
+        self.window.rf_path_combo.setCurrentIndex(3)
+        self.assertTrue(self.window.draw_button.isEnabled())
+        self.assertFalse(self.bench.events)
+
+    def test_scope_preview_limits_power_and_never_starts_acquisition(self):
+        self.enter_settings()
+        self.window.textbox_power.setText("20")
+        self.window.measurement_combo.setCurrentIndex(1)
+        self.assertTrue(self.window.scope_box.isVisible())
+        self.assertEqual(self.window.textbox_power.text(), "20")
+        self.assertFalse(self.window.textbox_power.hasAcceptableInput())
+        self.assertIn("+17 dBm", self.window.settings_error)
+        self.window.textbox_power.setText("17")
+        self.assertTrue(self.window.textbox_power.hasAcceptableInput())
+        self.assertIn("not available", self.window.settings_error)
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.assertFalse(self.window.repeat_button.isEnabled())
+        self.assertFalse(self.window.calibration_button.isEnabled())
+        self.assertEqual(self.window.scope_channel.currentText(), "CH1")
+        self.assertEqual(self.window.scope_scale.currentData(), 0.01)
+        self.assertEqual(self.window.scope_observation.value(), 10)
+        self.assertEqual(
+            self.window.axes.get_ylabel(), "Detector voltage / mV"
+        )
+        self.window.on_recapture()
+        self.window.on_repeat()
+        self.assertIsNone(self.window.worker)
+        self.assertFalse(self.bench.events)
+        self.window.measurement_combo.setCurrentIndex(0)
+        self.window.textbox_power.setText("20")
+        self.assertTrue(self.window.draw_button.isEnabled())
+
+    def test_direct_trace_has_no_resonance_marker_and_keeps_path_metadata(
+        self,
+    ):
+        self.enter_settings()
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        reflected = self.window.data
+        self.window.rf_path_combo.setCurrentIndex(3)
+        self.assertEqual(self.window.axes.get_ylabel(), "Source power / dBm")
+        self.assertTrue(
+            all(not len(x.get_xdata()) for x in self.window.trace_lines)
+        )
+        self.assertEqual(self.window.minimum_text.get_text(), "")
+        self.window.textbox2.setText("9")
+        self.bench.powers = iter(["-10", "-11", "-12"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        direct = self.window.data
+        self.assertEqual(direct.name(), "source_power")
+        self.assertEqual(direct.get_prop("acq_params")["rf_path"], "Direct")
+        self.assertEqual(self.window.minimum_text.get_text(), "")
+        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 0)
+        self.assertEqual(len(self.window.traces), 2)
+        np.testing.assert_array_equal(
+            self.window.trace_lines[-1].get_xdata(), [5, 7, 9]
+        )
+        self.window.rf_path_combo.setCurrentIndex(1)
+        np.testing.assert_array_equal(
+            self.window.trace_lines[-1].get_xdata(), [5, 6, 7]
+        )
+        self.assertIn("6 GHz", self.window.minimum_text.get_text())
+        self.assertIs(self.window.traces[0], reflected)
+        destination = pathlib.Path(self.directory.name) / "paths.h5"
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getSaveFileName",
+            return_value=(str(destination), ""),
+        ):
+            self.window.save_file("data")
+        for index, original in enumerate([reflected, direct], start=1):
+            loaded = nddata_hdf5(
+                f"paths.h5/sweep_{index:03d}", directory=self.directory.name
+            )
+            self.assertEqual(
+                loaded.get_prop("acq_params"), original.get_prop("acq_params")
+            )
+
     def test_single_sweep_plots_progress_and_marks_measured_minimum(self):
         self.enter_settings()
         self.bench.hook = self.pause_second_read
@@ -141,6 +258,8 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertFalse(self.window.textbox1.isEnabled())
         self.assertFalse(self.window.mpl_toolbar.isEnabled())
         self.assertFalse(self.window.canvas.isEnabled())
+        self.assertFalse(self.window.measurement_combo.isEnabled())
+        self.assertFalse(self.window.rf_path_combo.isEnabled())
         self.wait_until(lambda: self.window.progress_bar.value() == 1)
         np.testing.assert_array_equal(
             self.window.trace_lines[-1].get_ydata(), [-10]
@@ -307,7 +426,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.wait_until(lambda: self.window.worker is None)
         first = self.window.data
         self.window.textbox1.setText("7")
-        self.window.textbox2.setText("9")
+        self.window.textbox2.setText("8")
         self.window.spinbox_points.setValue(2)
         self.bench.powers = iter(["-15", "-25"])
         self.window.draw_button.click()
@@ -317,11 +436,11 @@ class TestReflectionGUI(unittest.TestCase):
             self.window.trace_lines[-2].get_xdata(), [5, 6, 7]
         )
         np.testing.assert_array_equal(
-            self.window.trace_lines[-1].get_xdata(), [7, 9]
+            self.window.trace_lines[-1].get_xdata(), [7, 8]
         )
-        np.testing.assert_array_equal(self.window.axes.get_xlim(), [5, 9])
+        np.testing.assert_array_equal(self.window.axes.get_xlim(), [5, 8])
         self.assertIn(
-            "9 GHz, -25.000 dBm", self.window.minimum_text.get_text()
+            "8 GHz, -25.000 dBm", self.window.minimum_text.get_text()
         )
         self.assertIn("endpoint", self.window.minimum_text.get_text())
 
@@ -333,7 +452,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.window.traces[-1].get_prop("status"), "error")
         self.assertEqual(self.window.trace_lines[-1].get_linestyle(), "--")
         self.assertIn(
-            "9 GHz, -25.000 dBm", self.window.minimum_text.get_text()
+            "8 GHz, -25.000 dBm", self.window.minimum_text.get_text()
         )
 
     def test_stop_between_repeat_sweeps_cancels_pending_restart(self):

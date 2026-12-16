@@ -13,6 +13,34 @@ import numpy as np
 import PySide6.QtCore as qt6c
 from pyspecdata import nddata
 
+# {{{ Share bench limits between the GUI and acquisition validation.
+RF_PATHS = {
+    "PE83CR006": (4e9, 8e9),
+    "PE8403": (7e9, 12.4e9),
+    "Direct": (5e9, 9e9),
+}
+POWER_LIMITS = {"Gigatronics": 20, "Scope": 17}
+
+
+def validate_sweep(start_Hz, stop_Hz, power_dBm, rf_path, measurement):
+    if rf_path not in RF_PATHS:
+        raise ValueError("Select a circulator or direct source measurement")
+    lower, upper = RF_PATHS[rf_path]
+    lower, upper = max(5e9, lower), min(9e9, upper)
+    if not lower <= start_Hz < stop_Hz <= upper:
+        raise ValueError(
+            f"Specify increasing limits within {lower / 1e9:g}–"
+            f"{upper / 1e9:g} GHz for {rf_path}"
+        )
+    if measurement not in POWER_LIMITS:
+        raise ValueError("Select a supported measurement device")
+    maximum = POWER_LIMITS[measurement]
+    if not -50 <= power_dBm <= maximum:
+        raise ValueError(f"Specify source power within -50 to +{maximum} dBm")
+
+
+# }}}
+
 
 class ReflectionWorker(qt6c.QThread):
     """Create once per sweep; call stop() from the GUI to cancel.
@@ -38,8 +66,10 @@ class ReflectionWorker(qt6c.QThread):
         stop_Hz,
         power_dBm,
         *,
+        rf_path,
         prologix_ip,
         gpib_address,
+        measurement="Gigatronics",
         prologix_port=1234,
         points=101,
         settling_ms=10.0,
@@ -47,10 +77,9 @@ class ReflectionWorker(qt6c.QThread):
     ):
         super().__init__(parent)
         self.source = source
-        if not 5e9 <= start_Hz < stop_Hz <= 9e9:
-            raise ValueError("Specify increasing limits within 5–9 GHz")
-        if not -50 <= power_dBm <= 20:
-            raise ValueError("Specify source power within -50 to +20 dBm")
+        validate_sweep(start_Hz, stop_Hz, power_dBm, rf_path, measurement)
+        if measurement == "Scope":
+            raise ValueError("Scope acquisition is not available yet")
         if type(points) is not int or not 2 <= points <= 100001:
             raise ValueError("Specify 2–100001 sweep points")
         if not 0 <= settling_ms <= 10000:
@@ -65,6 +94,12 @@ class ReflectionWorker(qt6c.QThread):
         if type(prologix_port) is not int or not 1 <= prologix_port <= 65535:
             raise ValueError("Invalid Prologix TCP port")
         self.settings = {
+            "measurement": measurement,
+            "rf_path": rf_path,
+            "rated_start_Hz": RF_PATHS[rf_path][0],
+            "rated_stop_Hz": RF_PATHS[rf_path][1],
+            "allowed_start_Hz": max(5e9, RF_PATHS[rf_path][0]),
+            "allowed_stop_Hz": min(9e9, RF_PATHS[rf_path][1]),
             "start_Hz": float(start_Hz),
             "stop_Hz": float(stop_Hz),
             "power_dBm": float(power_dBm),
@@ -110,7 +145,11 @@ class ReflectionWorker(qt6c.QThread):
                 .setaxis("frequency", self.frequencies.copy())
                 .set_units("frequency", "Hz")
                 .set_units("dBm")
-                .name("reflection")
+                .name(
+                    "source_power"
+                    if self.settings["rf_path"] == "Direct"
+                    else "reflection"
+                )
             )
             data.set_prop("acq_params", self.settings.copy())
             data.set_prop(

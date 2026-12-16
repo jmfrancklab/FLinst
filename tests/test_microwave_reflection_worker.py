@@ -122,6 +122,7 @@ class TestReflectionWorker(unittest.TestCase):
             start_Hz=5e9,
             stop_Hz=7e9,
             power_dBm=-10,
+            rf_path="PE83CR006",
             source=self.source,
             prologix_ip="test.invalid",
             gpib_address=13,
@@ -414,6 +415,48 @@ class TestReflectionWorker(unittest.TestCase):
             ):
                 self.make_worker(**settings)
         self.assertFalse(self.events)
+
+    def test_rf_path_limits_are_checked_before_instrument_io(self):
+        for rf_path, lower, upper in [
+            ("PE83CR006", 5e9, 8e9),
+            ("PE8403", 7e9, 9e9),
+            ("Direct", 5e9, 9e9),
+        ]:
+            with self.subTest(rf_path=rf_path):
+                worker = self.make_worker(
+                    rf_path=rf_path, start_Hz=lower, stop_Hz=upper
+                )
+                self.assertEqual(worker.settings["allowed_start_Hz"], lower)
+                self.assertEqual(worker.settings["allowed_stop_Hz"], upper)
+                for start, stop in [(lower - 1, upper), (lower, upper + 1)]:
+                    with self.assertRaisesRegex(ValueError, "limits"):
+                        self.make_worker(
+                            rf_path=rf_path, start_Hz=start, stop_Hz=stop
+                        )
+        for rf_path in [None, "unknown"]:
+            with self.assertRaisesRegex(ValueError, "Select a circulator"):
+                self.make_worker(rf_path=rf_path)
+        self.assertFalse(self.events)
+
+    def test_scope_limit_and_unavailable_acquisition_open_nothing(self):
+        for power in [17.1, 20, np.nan]:
+            with self.assertRaisesRegex(ValueError, r"\+17 dBm"):
+                self.make_worker(measurement="Scope", power_dBm=power)
+        with self.assertRaisesRegex(ValueError, "not available"):
+            self.make_worker(measurement="Scope", power_dBm=17)
+        with self.assertRaisesRegex(ValueError, "measurement device"):
+            self.make_worker(measurement="unknown")
+        self.assertFalse(self.events)
+
+    def test_direct_measurement_records_source_power_and_path(self):
+        data = self.run_worker(rf_path="Direct", stop_Hz=9e9)
+        self.assertEqual(data.name(), "source_power")
+        self.assertEqual(data.get_prop("acq_params")["rf_path"], "Direct")
+        self.assertEqual(data.get_prop("acq_params")["rated_stop_Hz"], 9e9)
+        self.assertEqual(data.get_prop("status"), "complete")
+        np.testing.assert_array_equal(
+            data.getaxis("frequency"), [5e9, 7e9, 9e9]
+        )
 
 
 if __name__ == "__main__":

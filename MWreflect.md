@@ -6,6 +6,31 @@ over Prologix Ethernet–GPIB**. The GUI follows MWtune and runs without the
 instrument-control server or SpinCore's compiled extension. It does not
 measure phase or calibrated S11, normalize traces, or fit Q.
 
+## Measurement setup
+
+Select **Gigatronics 8541C/80401A** and an RF path before acquisition:
+
+| RF path | Rated band | Allowed sweep |
+| --- | --- | --- |
+| PE83CR006 | 4–8 GHz | 5–8 GHz |
+| PE8403 | 7–12.4 GHz | 7–9 GHz |
+| Direct Source Measurement -- Without circulator | Source: 5–9 GHz | 5–9 GHz |
+
+Changing the RF path preserves the entered frequencies. An incompatible
+range disables acquisition and shows the allowed limits. The worker also
+checks these limits before connecting or enabling RF.
+
+Direct measurements display **Source power / dBm** without a resonance
+marker. Only traces matching the selected measurement device and RF path
+are plotted; **Save Data** still saves all retained traces, including their
+RF paths and rated/allowed bands.
+
+**GDS-3504 + HP 423A** currently shows a disabled scope-settings preview
+and **Calibrate Detector…** button. Scope acquisition and calibration are
+not implemented yet. The selected detector path limits source power to
+**+17 dBm**; the Gigatronics path retains its **+20 dBm** ceiling. Selecting
+either device makes no instrument connection.
+
 ## Installation without SpinCore
 
 Use Python 3.11 or later in an activated virtual environment. From this
@@ -140,15 +165,16 @@ protect against an externally enabled source or a different RF setup.
    resonator to the next port in its circulation direction, and the reflected
    output to the 80401A. Follow the circulator's actual port markings.
 2. Confirm the circulator's usable band, cable/attenuator ratings, sensor
-   limits, and a suitable source power for this setup. The GUI's allowed
-   5–9 GHz and -50 to +20 dBm ranges are source limits, not approval of the
-   complete RF path. These bench inputs must be established before RF tests.
+   limits, and a suitable source power for this setup. The selected RF path
+   restricts the frequency range; the -50 to +20 dBm source range does not
+   establish a safe bench power. Check the complete path before RF tests.
 3. Prepare, calibrate, and zero the sensor manually according to the
    [8540C manual][meter] and the sensor instructions. Reconnect the reflection
    path with RF off. MWreflect does not perform calibration or zeroing.
-4. Enter the frequency limits and source power. The editable starting
-   defaults are 101 points and 10 ms additional settling. Each frequency
-   is rounded to the source's [1 Hz resolution][source]. **Frequency step /
+4. Select the RF path, then enter frequency limits and source power. The
+   editable starting defaults are 101 points and 10 ms additional settling.
+   Each frequency is rounded to the source's [1 Hz resolution][source].
+   **Frequency step /
    Hz**, beside **Points**, shows mean spacing rounded to whole Hz.
    Editing either updates
    the other, preserving both endpoints. Values are clamped to at least
@@ -181,12 +207,12 @@ automatically after an error.
 
 The last six traces, including a partial sweep, remain in memory with their
 own frequency grids. Older traces fade; interrupted/failed traces are dashed.
-Only the latest complete trace has a minimum marker. An endpoint minimum
-is explicitly marked as unresolved. Displayed sweep time includes connection
-setup, measurement, and cleanup; the additional settling setting alone does
-not determine refresh speed. The controller read timeout is 3 seconds and
-the TCP line deadline is 5 seconds; slow full averaging can cause a reported
-timeout and requires bench investigation.
+Only the latest complete displayed reflection trace has a minimum marker.
+An endpoint minimum is explicitly marked as unresolved. Displayed sweep time
+includes connection setup, measurement, and cleanup; the settling setting
+alone does not determine refresh speed. The controller read timeout is
+3 seconds and the TCP line deadline is 5 seconds; slow full averaging can
+cause a reported timeout and requires bench investigation.
 
 ## Saving and preferences
 
