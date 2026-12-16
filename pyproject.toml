@@ -19,6 +19,17 @@ dependencies = [
     "PyYAML",
 ]
 
+[project.optional-dependencies]
+mwreflect = [
+    "hidapi>=0.14",
+    "PySide6>=6.5",
+    "matplotlib>=3.7",
+    "pyspecdata>=0.9.45.14",
+    # Instruments.__init__ also exports the existing VXI-11 driver.
+    "python-vxi11",
+    "standard-xdrlib; python_version >= '3.13'",
+]
+
 [tool.setuptools.package-data]
 SpinCore_pp = ["config_params.yaml"]
 

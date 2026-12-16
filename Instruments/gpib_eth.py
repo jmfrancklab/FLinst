@@ -14,7 +14,7 @@ class prologix_connection(object):
     of which instrument we are "facing".
     """
 
-    def __init__(self, ip="192.168.0.162", port=1234):
+    def __init__(self, ip="192.168.0.162", port=1234, timeout=None):
         """
         Parameters
         ==============
@@ -22,6 +22,9 @@ class prologix_connection(object):
             the ip adress of the prologix adapter
         port : int
             the socket of the prologix ip adapter
+        timeout : float or None
+            Optional TCP connection and controller identification timeout,
+            in seconds. None preserves the blocking connection behavior.
         """
         self.current_address = None
         self.current_eos = None
@@ -29,7 +32,13 @@ class prologix_connection(object):
         self.opened_ip = None
         self.requested_ip = ip
         self.socket = None
-        self.open(ip, port)
+        self.timeout = timeout
+        try:
+            self.open(ip, port)
+        except Exception:
+            if self.socket is not None:
+                self.socket.close()
+            raise
         return
 
     def __enter__(self):
@@ -43,14 +52,14 @@ class prologix_connection(object):
         self.socket = socket.socket(
             socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP
         )
+        if self.timeout is not None:
+            self.socket.settimeout(self.timeout)
         try:
             self.socket.connect((ip, port))
         except Exception:
             raise ValueError(
                 "Can't connect to port " + str(port) + " on " + ip
             )
-        # here I don't set a timeout, since that seems to demand that we
-        # receive everything in the buffer
         self.socket.send(("++mode 1" + "\r").encode("utf-8"))
         self.socket.send(("++ifc" + "\r").encode("utf-8"))
         self.socket.send(("++auto 0" + "\r").encode("utf-8"))
@@ -127,10 +136,28 @@ class gpib_eth(object):
             self.socket.send(("++eos " + str(self.eos) + "\r").encode("utf-8"))
             self.prologix_instance.current_eos = self.eos
 
-    def readandchop(self):  # unique to the ethernet one
+    def readandchop(self, complete=False):  # unique to the ethernet one
         self.setaddr()
         self.socket.settimeout(5)
         try:
+            # {{{ Opt in to bounded LF framing for ASCII measurements.
+            #     A numeric TCP fragment must not become a power reading.
+            if complete:
+                deadline = time.monotonic() + 5
+                response = bytearray()
+                while len(response) < 1024:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Incomplete GPIB line")
+                    self.socket.settimeout(remaining)
+                    chunk = self.socket.recv(1)
+                    if not chunk:
+                        raise ConnectionError("GPIB connection closed")
+                    response.extend(chunk)
+                    if chunk == b"\n":
+                        return response.decode("ascii").rstrip("\r\n")
+                raise ValueError("GPIB line exceeds 1024 bytes")
+            # }}}
             retval = self.socket.recv(1024).decode(
                 "utf-8"
             )  # get rid of dos newline
@@ -140,16 +167,23 @@ class gpib_eth(object):
                 f" {self.prologix_instance.requested_ip}, GPIB address"
                 f" {self.address}"
             )
+        finally:
+            if complete:
+                self.socket.settimeout(5)
         while (retval[-1] == "\r") or (
             retval[-1] == "\n"
         ):  # there should be a function for this (i.e. chop, etc)!
             retval = retval[:-1]
         return retval
 
-    def readline(self):
+    def readline(self, complete=False):
+        """Read ASCII data; complete=True requires LF within five seconds."""
         self.setaddr()
-        self.socket.send(("++read 10" + "\r").encode("utf-8"))
-        return self.readandchop()
+        if complete:
+            self.socket.sendall(b"++read 10\r")
+        else:
+            self.socket.send(("++read 10" + "\r").encode("utf-8"))
+        return self.readandchop(complete=complete)
 
     def read(self):
         self.setaddr()
