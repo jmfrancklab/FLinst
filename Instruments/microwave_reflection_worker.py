@@ -67,10 +67,17 @@ class ReflectionWorker(qt6c.QThread):
         power_dBm,
         *,
         rf_path,
-        prologix_ip,
-        gpib_address,
+        prologix_ip=None,
+        gpib_address=None,
         measurement="Gigatronics",
         prologix_port=1234,
+        gds_ip=None,
+        gds_port=None,
+        channel=1,
+        volts_per_div=0.01,
+        offset_V=0,
+        observation_ms=10,
+        polarity=-1,
         points=101,
         settling_ms=10.0,
         parent=None,
@@ -78,8 +85,6 @@ class ReflectionWorker(qt6c.QThread):
         super().__init__(parent)
         self.source = source
         validate_sweep(start_Hz, stop_Hz, power_dBm, rf_path, measurement)
-        if measurement == "Scope":
-            raise ValueError("Scope acquisition is not available yet")
         if type(points) is not int or not 2 <= points <= 100001:
             raise ValueError("Specify 2–100001 sweep points")
         if not 0 <= settling_ms <= 10000:
@@ -87,12 +92,6 @@ class ReflectionWorker(qt6c.QThread):
         self.frequencies = np.rint(np.linspace(start_Hz, stop_Hz, points))
         if np.any(np.diff(self.frequencies) < 1):
             raise ValueError("Sweep points must be separated by at least 1 Hz")
-        if not prologix_ip or type(gpib_address) is not int:
-            raise ValueError("Configure the Prologix IP and GPIB address")
-        if not 0 <= gpib_address <= 30:
-            raise ValueError("GPIB address must be between 0 and 30")
-        if type(prologix_port) is not int or not 1 <= prologix_port <= 65535:
-            raise ValueError("Invalid Prologix TCP port")
         self.settings = {
             "measurement": measurement,
             "rf_path": rf_path,
@@ -105,15 +104,60 @@ class ReflectionWorker(qt6c.QThread):
             "power_dBm": float(power_dBm),
             "points": points,
             "settling_ms": float(settling_ms),
-            "prologix_ip": prologix_ip,
-            "prologix_port": prologix_port,
-            "gpib_address": gpib_address,
-            "sensor_model_configured": "80401A",
             "frequency_resolution_Hz": 1.0,
-            "meter_trigger": "TR2",
-            "meter_averaging": "auto",
-            "gpib_read_timeout_ms": 3000,
         }
+        if measurement == "Scope":
+            if (
+                not gds_ip
+                or type(gds_port) is not int
+                or not 1 <= gds_port <= 65535
+            ):
+                raise ValueError("Configure gds_ip and gds_port in active.ini")
+            if channel not in (1, 2, 3, 4) or polarity not in (-1, 1):
+                raise ValueError("Invalid scope channel or detector polarity")
+            if not (
+                0.002 <= volts_per_div <= 5
+                and np.isfinite(offset_V)
+                and 1 <= observation_ms <= 1000
+            ):
+                raise ValueError(
+                    "Invalid scope scale, offset, or observation time"
+                )
+            self.settings.update(
+                gds_ip=gds_ip,
+                gds_port=gds_port,
+                channel=channel,
+                volts_per_div=volts_per_div,
+                offset_V=offset_V,
+                observation_ms=observation_ms,
+                detector_polarity=polarity,
+                detector_model="HP 423A",
+                impedance_ohm=1000000,
+                coupling="DC",
+                probe_ratio=1,
+                bandwidth_Hz=20000000,
+                acquisition_mode="sample",
+                invert=False,
+            )
+        else:
+            if not prologix_ip or type(gpib_address) is not int:
+                raise ValueError("Configure the Prologix IP and GPIB address")
+            if not 0 <= gpib_address <= 30:
+                raise ValueError("GPIB address must be between 0 and 30")
+            if (
+                type(prologix_port) is not int
+                or not 1 <= prologix_port <= 65535
+            ):
+                raise ValueError("Invalid Prologix TCP port")
+            self.settings.update(
+                prologix_ip=prologix_ip,
+                prologix_port=prologix_port,
+                gpib_address=gpib_address,
+                sensor_model_configured="80401A",
+                meter_trigger="TR2",
+                meter_averaging="auto",
+                gpib_read_timeout_ms=3000,
+            )
         self.cancel = Event()
 
     def stop(self):
@@ -134,7 +178,8 @@ class ReflectionWorker(qt6c.QThread):
             )
 
     def run(self):
-        source = meter = connection = data = None
+        source = meter = scope = connection = data = None
+        scope_mode = self.settings["measurement"] == "Scope"
         count = 0
         errors = []
         rf_status = "not_connected"
@@ -144,13 +189,16 @@ class ReflectionWorker(qt6c.QThread):
                 nddata(np.full(len(self.frequencies), np.nan), "frequency")
                 .setaxis("frequency", self.frequencies.copy())
                 .set_units("frequency", "Hz")
-                .set_units("dBm")
-                .name(
+                .set_units("mV" if scope_mode else "dBm")
+            )
+            if scope_mode:
+                data.name("detector_voltage")
+            else:
+                data.name(
                     "source_power"
                     if self.settings["rf_path"] == "Direct"
                     else "reflection"
                 )
-            )
             data.set_prop("acq_params", self.settings.copy())
             data.set_prop(
                 "started_utc", datetime.now(timezone.utc).isoformat()
@@ -158,10 +206,6 @@ class ReflectionWorker(qt6c.QThread):
             data.set_prop("status", "in_progress")
             if self.cancel.is_set():
                 return
-
-            # {{{ Import drivers only when an explicitly requested sweep runs.
-            from Instruments.gpib_eth import prologix_connection
-            from Instruments.gigatronics import gigatronics
 
             source = self.source
             rf_status = "off"
@@ -175,36 +219,56 @@ class ReflectionWorker(qt6c.QThread):
             )
             if self.cancel.is_set():
                 return
-            connection = prologix_connection(
-                self.settings["prologix_ip"],
-                self.settings["prologix_port"],
-                timeout=5,
-            )
-            connection.socket.sendall(b"++read_tmo_ms 3000\r")
-            meter = gigatronics(connection, self.settings["gpib_address"])
-            meter.write("TR0")
-            meter.write("*IDN?")
-            identification = meter.readline(complete=True)
-            fields = identification.split(",")
-            if len(fields) != 4 or fields[:2] != ["GIGA-TRONICS", "8541C"]:
-                raise ValueError(f"Expected an 8541C, got {identification!r}")
-            data.set_prop("meter_identification", identification)
-            # }}}
+            # {{{ Verify the selected measuring instrument before enabling RF.
+            if scope_mode:
+                from Instruments.gds3504_eth import GDS3504
 
-            # {{{ Select raw CW sensor A power with a fresh automatic average.
-            #     The 8541C firmware 4.12 rejects CH 1 EN; AP selects sensor A.
-            for command in [
-                "AP",
-                "CW A",
-                "LG",
-                "RL0",
-                "AE OF0",
-                "AE FA",
-            ]:
-                if self.cancel.is_set():
-                    return
-                meter.write(command)
-                self.check_meter(meter, command)
+                scope = GDS3504(
+                    self.settings["gds_ip"],
+                    self.settings["gds_port"],
+                    self.settings["channel"],
+                )
+                data.set_prop("scope_identification", scope.identification)
+                scope.configure(
+                    self.settings["volts_per_div"],
+                    self.settings["offset_V"],
+                    self.settings["observation_ms"] / 10000,
+                )
+            else:
+                from Instruments.gpib_eth import prologix_connection
+                from Instruments.gigatronics import gigatronics
+
+                connection = prologix_connection(
+                    self.settings["prologix_ip"],
+                    self.settings["prologix_port"],
+                    timeout=5,
+                )
+                connection.socket.sendall(b"++read_tmo_ms 3000\r")
+                meter = gigatronics(connection, self.settings["gpib_address"])
+                meter.write("TR0")
+                meter.write("*IDN?")
+                identification = meter.readline(complete=True)
+                fields = identification.split(",")
+                if len(fields) != 4 or fields[:2] != ["GIGA-TRONICS", "8541C"]:
+                    raise ValueError(
+                        f"Expected an 8541C, got {identification!r}"
+                    )
+                data.set_prop("meter_identification", identification)
+                # Firmware 4.12 selects sensor A with AP.
+                for command in [
+                    "AP",
+                    "CW A",
+                    "LG",
+                    "RL0",
+                    "AE OF0",
+                    "AE FA",
+                ]:
+                    if self.cancel.is_set():
+                        return
+                    meter.write(command)
+                    self.check_meter(meter, command)
+            if self.cancel.is_set():
+                return
             source.power = self.settings["power_dBm"]
             data.set_prop("source_power_readback_dBm", source.power)
             if not np.isclose(
@@ -226,7 +290,8 @@ class ReflectionWorker(qt6c.QThread):
                     or abs(readback - frequency) > 0.5
                 ):
                     raise ValueError("Source frequency readback mismatch")
-                meter.write(f"AE FR {frequency:.0f} HZ")
+                if meter is not None:
+                    meter.write(f"AE FR {frequency:.0f} HZ")
                 if self.cancel.is_set():
                     break
                 if index == 0:
@@ -234,18 +299,54 @@ class ReflectionWorker(qt6c.QThread):
                     source.rf = True
                 if self.cancel.wait(self.settings["settling_ms"] / 1000):
                     break
-                meter.write("TR2")
-                # Read once: read_power() retries could conceal a bad reading.
-                response = meter.readline(complete=True)
-                if not response.isascii() or "_" in response:
-                    raise ValueError(
-                        f"Malformed reflected power: {response!r}"
+                if scope is not None:
+                    # Each capture starts and ends with acquisition stopped.
+                    trace = scope.waveform()
+                    if trace.get_prop("clipped"):
+                        raise ValueError(
+                            f"Scope waveform clipped at {frequency:g} Hz"
+                        )
+                    header = trace.get_prop("waveform_header")
+                    duration_ms = (
+                        1000
+                        * len(trace.data)
+                        * float(header["Sampling Period"])
                     )
-                power = float(response)
-                if not np.isfinite(power) or power == -999.9:
-                    raise ValueError(f"Invalid reflected power: {response!r}")
-                self.check_meter(meter)
-                data.data[index] = power
+                    if not np.allclose(
+                        [
+                            duration_ms,
+                            float(header["Vertical Scale"]),
+                            float(header["Vertical Position"]),
+                        ],
+                        [
+                            self.settings["observation_ms"],
+                            self.settings["volts_per_div"],
+                            self.settings["offset_V"],
+                        ],
+                        rtol=1e-4,
+                        atol=1e-9,
+                    ):
+                        raise ValueError(
+                            "Waveform settings differ from the requested sweep"
+                        )
+                    value = 1000 * trace.data.mean()
+                    if not np.isfinite(value):
+                        raise ValueError("Invalid detector voltage")
+                else:
+                    meter.write("TR2")
+                    # A read_power() retry could conceal a bad reading.
+                    response = meter.readline(complete=True)
+                    if not response.isascii() or "_" in response:
+                        raise ValueError(
+                            f"Malformed reflected power: {response!r}"
+                        )
+                    value = float(response)
+                    if not np.isfinite(value) or value == -999.9:
+                        raise ValueError(
+                            f"Invalid reflected power: {response!r}"
+                        )
+                    self.check_meter(meter)
+                data.data[index] = value
                 count += 1
                 self.progress.emit(data["frequency", :count].C, len(data.data))
         except Exception as error:
@@ -256,6 +357,7 @@ class ReflectionWorker(qt6c.QThread):
             # {{{ Disable RF first; report every cleanup failure independently.
             for name, instrument in [
                 ("Source", source),
+                ("Scope", scope),
                 ("Meter", meter),
                 ("Prologix", connection),
             ]:

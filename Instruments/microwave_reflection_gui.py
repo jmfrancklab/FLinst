@@ -29,6 +29,11 @@ PROLOGIX_IP = (
     config.get("network_params", "prologix_ip", fallback="").strip() or None
 )
 PROLOGIX_PORT = config.getint("network_params", "prologix_port", fallback=1234)
+GDS_IP = config.get("network_params", "gds_ip", fallback="").strip()
+try:
+    GDS_PORT = config.getint("network_params", "gds_port", fallback=0)
+except ValueError:
+    GDS_PORT = 0  # An invalid scope port only disables scope acquisition.
 GIGATRONICS_ADDRESS = config.getint(
     "network_params", "gigatronics_address", fallback=None
 )
@@ -92,7 +97,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.create_main_frame()
         self.create_status_bar()
         self.on_setup_change()
-        self.measurement_combo.setFocus()
+        self.settings_button.setFocus()
 
     @property
     def settings_error(self):
@@ -116,8 +121,9 @@ class ReflectionWindow(qt6w.QMainWindow):
         except ValueError as error:
             return str(error)
         if self.measurement_combo.currentData() == "Scope":
-            return "Scope acquisition is not available yet."
-        if not PROLOGIX_IP or GIGATRONICS_ADDRESS is None:
+            if not GDS_IP or not 1 <= GDS_PORT <= 65535:
+                return "Set gds_ip and gds_port in active.ini."
+        elif not PROLOGIX_IP or GIGATRONICS_ADDRESS is None:
             return "Set Prologix IP and GPIB address in active.ini."
         return ""
 
@@ -131,6 +137,10 @@ class ReflectionWindow(qt6w.QMainWindow):
             "Rounded to the nearest 0.1 dBm. Choose a suitable bench power."
         )
         rf_path = self.rf_path_combo.currentData()
+        self.setup_summary.setText(
+            f"{self.measurement_combo.currentText()}  ·  "
+            f"{rf_path or 'Select an RF path in Settings'}"
+        )
         if rf_path is None:
             self.band_label.setText("Select an RF path before acquisition.")
         else:
@@ -180,14 +190,20 @@ class ReflectionWindow(qt6w.QMainWindow):
             qt6c.QSignalBlocker(self.spinbox_points),
             qt6c.QSignalBlocker(self.spinbox_step),
         ):
+            decimals = self.step_unit.currentData()
+            hz_per_unit = 10**decimals
             self.spinbox_points.setMaximum(min(100001, span + 1))
             if self.sender() is self.spinbox_step:
                 self.spinbox_points.setValue(
-                    round(span / self.spinbox_step.value()) + 1
+                    round(span / (self.spinbox_step.value() * hz_per_unit)) + 1
                 )
-            self.spinbox_step.setRange(max(1, span / 100000), span)
+            self.spinbox_step.setDecimals(decimals)
+            self.spinbox_step.setSingleStep(1 / hz_per_unit)
+            self.spinbox_step.setRange(
+                max(1, span / 100000) / hz_per_unit, span / hz_per_unit
+            )
             self.spinbox_step.setValue(
-                span / (self.spinbox_points.value() - 1)
+                span / (self.spinbox_points.value() - 1) / hz_per_unit
             )
         # }}}
 
@@ -223,6 +239,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.spinbox_points,
             self.spinbox_step,
             self.spinbox_settling,
+            self.scope_box,
             self.mpl_toolbar,
             self.canvas,
             self.measurement_combo,
@@ -230,6 +247,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         ]:
             w.setEnabled(not busy)
         self.spinbox_step.setEnabled(valid_range and not busy)
+        self.step_unit.setEnabled(valid_range and not busy)
 
     def on_reset_screen(self):
         if self.worker is not None or self.repeating:
@@ -331,6 +349,13 @@ class ReflectionWindow(qt6w.QMainWindow):
                 prologix_ip=PROLOGIX_IP,
                 prologix_port=PROLOGIX_PORT,
                 gpib_address=GIGATRONICS_ADDRESS,
+                gds_ip=GDS_IP,
+                gds_port=GDS_PORT,
+                channel=self.scope_channel.currentIndex() + 1,
+                volts_per_div=self.scope_scale.currentData(),
+                offset_V=self.scope_offset.value(),
+                observation_ms=self.scope_observation.currentData(),
+                polarity=self.scope_polarity.currentData(),
                 points=int(self.spinbox_points.value()),
                 settling_ms=self.spinbox_settling.value(),
                 parent=self,
@@ -471,7 +496,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         ]
         label = "Reflected power / dBm"
         if measurement == "Scope":
-            label = "Detector voltage / mV"
+            label = "Detector voltage (polarity corrected) / mV"
         elif rf_path == "Direct":
             label = "Source power / dBm"
         self.axes.set_ylabel(label, color="white")
@@ -491,7 +516,13 @@ class ReflectionWindow(qt6w.QMainWindow):
                 self.axes.set_xlim(lower, upper)
             for index, data in enumerate(traces):
                 line = self.trace_lines[index - len(traces)]
-                line.set_data(data.getaxis("frequency") / 1e9, data.data)
+                values = data.data
+                if measurement == "Scope":
+                    values = (
+                        values
+                        * data.get_prop("acq_params")["detector_polarity"]
+                    )
+                line.set_data(data.getaxis("frequency") / 1e9, values)
                 line.set_alpha(
                     1
                     if index == len(traces) - 1
@@ -504,18 +535,21 @@ class ReflectionWindow(qt6w.QMainWindow):
                 )
             self.axes.relim()
             self.axes.autoscale_view(scalex=False)
-            for data in reversed(traces):
+            for data, line in zip(
+                reversed(traces), reversed(self.trace_lines)
+            ):
                 if rf_path == "Direct":
                     break
                 if data.get_prop("status") != "complete":
                     continue
                 frequency = data.getaxis("frequency") / 1e9
-                index = data.data.argmin()
-                power = data.data[index]
+                values = line.get_ydata()
+                index = values.argmin()
+                power = values[index]
                 self.minimum_marker.set_data([frequency[index]], [power])
                 label = (
                     f"Latest complete minimum: {frequency[index]:.9g} GHz, "
-                    f"{power:.3f} dBm"
+                    f"{power:.3f} {data.get_units()}"
                 )
                 if index in [0, len(frequency) - 1]:
                     label += " (endpoint; resonance unresolved)"
@@ -541,7 +575,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.axes.set_facecolor("#202020")
         self.axes.tick_params(colors="white", grid_color="#606060")
         for spine in self.axes.spines.values():
-            spine.set_color("white")
+            spine.set_color("#67727b")
         self.axes.set_xlim(5, 9)
         self.axes.set_yticks([])  # There are no measured powers yet.
         self.trace_lines = [
@@ -569,7 +603,8 @@ class ReflectionWindow(qt6w.QMainWindow):
 
         # {{{ Select the measurement device and the physical RF path.
         setup_box = qt6w.QGroupBox("Measurement setup")
-        setup_grid = qt6w.QGridLayout(setup_box)
+        setup_layout = qt6w.QVBoxLayout(setup_box)
+        setup_layout.setSpacing(3)
         self.measurement_combo = qt6w.QComboBox()
         self.measurement_combo.addItem(
             "Gigatronics 8541C/80401A", "Gigatronics"
@@ -588,18 +623,18 @@ class ReflectionWindow(qt6w.QMainWindow):
             )
         self.band_label = qt6w.QLabel()
         self.band_label.setWordWrap(True)
-        setup_grid.addWidget(qt6w.QLabel("Measurement device"), 0, 0)
-        setup_grid.addWidget(self.measurement_combo, 0, 1)
-        setup_grid.addWidget(qt6w.QLabel("RF path"), 0, 2)
-        setup_grid.addWidget(self.rf_path_combo, 0, 3)
-        setup_grid.addWidget(self.band_label, 1, 0, 1, 4)
+        setup_layout.addWidget(qt6w.QLabel("Measurement device"))
+        setup_layout.addWidget(self.measurement_combo)
+        setup_layout.addWidget(qt6w.QLabel("RF path (Circulator)"))
+        setup_layout.addWidget(self.rf_path_combo)
+        setup_layout.addWidget(self.band_label)
         for combo in [self.measurement_combo, self.rf_path_combo]:
             combo.currentIndexChanged.connect(self.on_setup_change)
         # }}}
 
-        # {{{ Preview scope settings; acquisition is enabled in a later batch.
+        # {{{ Fixed scope settings for a raw CW detector sweep.
         self.scope_box = qt6w.QGroupBox("Oscilloscope")
-        scope_grid = qt6w.QGridLayout(self.scope_box)
+        scope_form = qt6w.QFormLayout(self.scope_box)
         self.scope_channel = qt6w.QComboBox()
         self.scope_channel.addItems([f"CH{n}" for n in range(1, 5)])
         self.scope_scale = qt6w.QComboBox()
@@ -610,41 +645,33 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.scope_offset.setRange(-0.5, 0.5)
         self.scope_offset.setDecimals(3)
         self.scope_offset.setSuffix(" V")
-        self.scope_observation = qt6w.QDoubleSpinBox()
-        self.scope_observation.setRange(1, 1000)
-        self.scope_observation.setValue(10)
-        self.scope_observation.setSuffix(" ms")
+        self.scope_observation = qt6w.QComboBox()
+        for ms in [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]:
+            self.scope_observation.addItem(f"{ms} ms", ms)
+        self.scope_observation.setCurrentIndex(3)
         self.scope_polarity = qt6w.QComboBox()
-        self.scope_polarity.addItems(["Negative", "Positive (Option 003)"])
+        self.scope_polarity.addItem("Negative", -1)
+        self.scope_polarity.addItem("Positive (Option 003)", 1)
         self.calibration_button = qt6w.QPushButton("Calibrate Detector…")
         self.calibration_button.setEnabled(False)
         self.calibration_button.setToolTip(
             "Detector calibration is not available yet."
         )
-        for index, (label, control) in enumerate(
-            [
-                ("Channel", self.scope_channel),
-                ("Voltage scale", self.scope_scale),
-                ("Vertical offset", self.scope_offset),
-                ("Observation time", self.scope_observation),
-                ("Detector polarity", self.scope_polarity),
-            ]
-        ):
-            row, column = divmod(index, 3)
-            scope_grid.addWidget(qt6w.QLabel(label), row, 2 * column)
-            scope_grid.addWidget(control, row, 2 * column + 1)
-            control.setEnabled(False)
-        scope_grid.addWidget(self.calibration_button, 1, 4, 1, 2)
-        scope_grid.addWidget(
-            qt6w.QLabel(
-                "1 MΩ · DC coupling · 1× · inversion off · 20 MHz bandwidth · "
-                "normal acquisition. Scope acquisition is not available yet."
-            ),
-            2,
-            0,
-            1,
-            6,
+        for label, control in [
+            ("Channel", self.scope_channel),
+            ("Voltage scale", self.scope_scale),
+            ("Vertical offset", self.scope_offset),
+            ("Observation time", self.scope_observation),
+            ("Detector polarity", self.scope_polarity),
+        ]:
+            scope_form.addRow(label, control)
+        scope_form.addRow(self.calibration_button)
+        scope_settings = qt6w.QLabel(
+            "1 MΩ · DC coupling · 1× · inversion off · 20 MHz bandwidth · "
+            "normal acquisition."
         )
+        scope_settings.setWordWrap(True)
+        scope_form.addRow(scope_settings)
         # }}}
 
         # {{{ Display connection settings without editable controls.
@@ -653,7 +680,9 @@ class ReflectionWindow(qt6w.QMainWindow):
         for label, value in [
             ("Source selection", "Auto (single device)"),
             ("Prologix IP", PROLOGIX_IP),
-            ("TCP port", PROLOGIX_PORT),
+            ("Prologix port", PROLOGIX_PORT),
+            ("Scope IP", GDS_IP or None),
+            ("Scope port", GDS_PORT or None),
             ("8541C GPIB address", GIGATRONICS_ADDRESS),
         ]:
             connection_form.addRow(
@@ -714,16 +743,24 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.grid_cb.stateChanged.connect(self.regen_plots)
         sampling_row = qt6w.QHBoxLayout()
         sampling_row.addWidget(self.spinbox_points)
-        sampling_row.addWidget(qt6w.QLabel("Frequency step / Hz"))
+        sampling_row.addWidget(qt6w.QLabel("Step"))
         sampling_row.addWidget(self.spinbox_step)
+        self.step_unit = qt6w.QComboBox()
+        for unit, decimals in [("Hz", 0), ("kHz", 3), ("MHz", 6)]:
+            self.step_unit.addItem(unit, decimals)
+        self.step_unit.currentIndexChanged.connect(self.on_sampling_edit)
+        sampling_row.addWidget(self.step_unit)
         sampling_form.addRow("Points", sampling_row)
         sampling_form.addRow("Settling / ms", self.spinbox_settling)
         sampling_form.addRow(self.grid_cb)
         # }}}
 
         # {{{ Acquisition controls and separate data and plot exports.
-        self.button_vbox = qt6w.QVBoxLayout()
+        actions = qt6w.QHBoxLayout()
         self.draw_button = qt6w.QPushButton("&Re-Capture")
+        self.draw_button.setStyleSheet(
+            "QPushButton:enabled { background-color: #245568; color: white; }"
+        )
         self.repeat_button = qt6w.QPushButton("Repeat")
         self.stop_button = qt6w.QPushButton("Stop")
         self.save_data_button = qt6w.QPushButton("Save Data")
@@ -737,7 +774,9 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.save_plot_button,
             self.reset_screen_button,
         ]:
-            self.button_vbox.addWidget(w)
+            if w is self.save_data_button:
+                actions.addStretch()
+            actions.addWidget(w)
         self.draw_button.setToolTip(
             "Enter frequency limits and power; set connections in active.ini."
         )
@@ -756,22 +795,64 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.reset_screen_button.clicked.connect(self.on_reset_screen)
         # }}}
 
-        # {{{ Keep MWtune's plot, toolbar, and lower row of box layouts.
-        hbox = qt6w.QHBoxLayout()
-        for w in [connection_box, sweep_box, sampling_box]:
-            hbox.addWidget(w)
-        hbox.addLayout(self.button_vbox)
-        vbox = qt6w.QVBoxLayout()
-        vbox.addWidget(self.canvas, 1)
-        vbox.addWidget(self.mpl_toolbar)
-        vbox.addWidget(setup_box)
-        vbox.addWidget(self.scope_box)
-        vbox.addLayout(hbox)
-        self.main_frame.setLayout(vbox)
+        # {{{ Let settings scroll independently so the plot keeps its height.
+        settings = qt6w.QWidget()
+        sidebar = qt6w.QVBoxLayout(settings)
+        sidebar.setContentsMargins(0, 0, 0, 0)
+        for box in [
+            setup_box,
+            sweep_box,
+            sampling_box,
+            self.scope_box,
+            connection_box,
+        ]:
+            sidebar.addWidget(box)
+        sidebar.addStretch()
+        for form in [sweep_form, sampling_form, scope_form, connection_form]:
+            form.setLabelAlignment(qt6c.Qt.AlignRight | qt6c.Qt.AlignVCenter)
+            form.setHorizontalSpacing(6)
+        scroll = qt6w.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(qt6w.QFrame.NoFrame)
+        scroll.setWidget(settings)
+        scroll.setFixedWidth(
+            settings.minimumSizeHint().width()
+            + scroll.verticalScrollBar().sizeHint().width()
+        )
+        self.settings_button = qt6w.QToolButton()
+        self.settings_button.setText("Settings")
+        self.settings_button.setCheckable(True)
+        self.settings_button.setToolButtonStyle(
+            qt6c.Qt.ToolButtonTextBesideIcon
+        )
+        self.settings_button.setArrowType(qt6c.Qt.RightArrow)
+        self.settings_button.toggled.connect(scroll.setVisible)
+        self.settings_button.toggled.connect(
+            lambda opened: self.settings_button.setArrowType(
+                qt6c.Qt.DownArrow if opened else qt6c.Qt.RightArrow
+            )
+        )
+        scroll.hide()
+        self.setup_summary = qt6w.QLabel()
+        header = qt6w.QHBoxLayout()
+        header.addWidget(self.settings_button)
+        header.addWidget(self.setup_summary)
+        header.addStretch()
+        plot = qt6w.QVBoxLayout()
+        plot.addWidget(self.canvas, 1)
+        plot.addWidget(self.mpl_toolbar)
+        plot.addLayout(actions)
+        body = qt6w.QHBoxLayout()
+        body.addWidget(scroll)
+        body.addLayout(plot, 1)
+        layout = qt6w.QVBoxLayout(self.main_frame)
+        layout.addLayout(header)
+        layout.addLayout(body, 1)
         self.setCentralWidget(self.main_frame)
         # }}}
 
         tab_order = [
+            self.settings_button,
             self.measurement_combo,
             self.rf_path_combo,
             self.textbox1,
@@ -779,8 +860,14 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.textbox_power,
             self.spinbox_points,
             self.spinbox_step,
+            self.step_unit,
             self.spinbox_settling,
             self.grid_cb,
+            self.scope_channel,
+            self.scope_scale,
+            self.scope_offset,
+            self.scope_observation,
+            self.scope_polarity,
             self.draw_button,
             self.repeat_button,
             self.stop_button,

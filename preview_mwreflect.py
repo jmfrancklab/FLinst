@@ -1,0 +1,99 @@
+"""Disposable MWreflect preview. Run python preview_mwreflect.py."""
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+from pyspecdata import nddata
+
+from Instruments import microwave_reflection_gui as gui
+
+
+class PreviewMeter:
+    def __init__(self, controller, address):
+        self.command = ""
+
+    def write(self, command):
+        self.command = command
+
+    def readline(self, complete=True):
+        if self.command == "*IDN?":
+            return "GIGA-TRONICS,8541C,MOCK,PREVIEW"
+        if self.command == "*ESR?":
+            return "000"
+        if self.command != "TR2":
+            raise ValueError(f"Unexpected preview query {self.command!r}")
+        return f"{preview_power():.4f}"
+
+    def close(self):
+        pass
+
+
+def preview_power():
+    loss = 0
+    if source.rf_path != "Direct":
+        loss = 18 / (1 + ((source.freq - 7.5e9) / 75e6) ** 2)
+    return source.power - loss
+
+
+class PreviewScope:
+    identification = "GW,GDS-3504,MOCK,PREVIEW"
+
+    def __init__(self, ip, port, channel):
+        self.channel = channel
+
+    def configure(self, scale, offset, seconds_per_div):
+        self.scale = scale
+        self.offset = offset
+        self.interval = 10 * seconds_per_div / 100
+
+    def waveform(self):
+        volts = -0.1 * 10 ** (preview_power() / 10)
+        data = nddata(np.full(100, volts), "t")
+        data.set_prop(
+            "waveform_header",
+            {
+                "Sampling Period": self.interval,
+                "Vertical Scale": self.scale,
+                "Vertical Position": self.offset,
+            },
+        )
+        data.set_prop("clipped", abs(volts + self.offset) >= 5 * self.scale)
+        return data
+
+    def close(self):
+        pass
+
+
+if __name__ == "__main__":
+    app = gui.qt6w.QApplication(sys.argv)
+    source = SimpleNamespace(
+        model="Mock SSG", serial_number="MOCK", firmware="PREVIEW", rf=False
+    )
+    with (
+        patch.object(gui, "PROLOGIX_IP", "preview.invalid"),
+        patch.object(gui, "GIGATRONICS_ADDRESS", 7),
+        patch.object(gui, "GDS_IP", "preview.invalid"),
+        patch.object(gui, "GDS_PORT", 12345),
+        patch("Instruments.gds3504_eth.GDS3504", PreviewScope),
+        patch("Instruments.gpib_eth.prologix_connection", return_value=Mock()),
+        patch("Instruments.gigatronics.gigatronics", PreviewMeter),
+        patch("socket.socket.connect", side_effect=RuntimeError("Mock only")),
+    ):
+        window = gui.ReflectionWindow(source)
+        window.setWindowTitle("MWreflect — mock instrument preview")
+        window.fig.suptitle("Mock instrument data", color="white")
+        window.rf_path_combo.currentIndexChanged.connect(
+            lambda: setattr(
+                source, "rf_path", window.rf_path_combo.currentData()
+            )
+        )
+        window.rf_path_combo.setCurrentIndex(
+            window.rf_path_combo.findData("PE83CR006")
+        )
+        window.textbox1.setText("7")
+        window.textbox2.setText("8")
+        window.textbox_power.setText("-10")
+        window.show()
+        app.exec()

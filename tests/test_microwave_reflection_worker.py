@@ -438,15 +438,119 @@ class TestReflectionWorker(unittest.TestCase):
                 self.make_worker(rf_path=rf_path)
         self.assertFalse(self.events)
 
-    def test_scope_limit_and_unavailable_acquisition_open_nothing(self):
+    def test_scope_limit_and_missing_endpoint_open_nothing(self):
         for power in [17.1, 20, np.nan]:
             with self.assertRaisesRegex(ValueError, r"\+17 dBm"):
                 self.make_worker(measurement="Scope", power_dBm=power)
-        with self.assertRaisesRegex(ValueError, "not available"):
+        with self.assertRaisesRegex(ValueError, "gds_port"):
             self.make_worker(measurement="Scope", power_dBm=17)
         with self.assertRaisesRegex(ValueError, "measurement device"):
             self.make_worker(measurement="unknown")
         self.assertFalse(self.events)
+
+    def scope_fixture(self):
+        scope = mock.Mock(identification="GW,GDS-3504,MOCK,1.20")
+        self.enterContext(
+            mock.patch("Instruments.gds3504_eth.GDS3504", return_value=scope)
+        )
+        scope.configure.side_effect = lambda *args: self.record(
+            "configure", *args
+        )
+        scope.close.side_effect = lambda: self.record("scope.close")
+
+        def waveform():
+            self.record("capture", self.frequency)
+            volts = float(next(self.powers)) / 1000
+            data = nddata(np.array([volts - 0.001, volts + 0.001]), "t")
+            data.set_prop("clipped", False)
+            data.set_prop(
+                "waveform_header",
+                {
+                    "Sampling Period": 0.005,
+                    "Vertical Scale": 0.01,
+                    "Vertical Position": 0,
+                },
+            )
+            return data
+
+        scope.waveform.side_effect = waveform
+        return scope
+
+    def test_scope_waveform_order_and_signed_means(self):
+        scope = self.scope_fixture()
+        data = self.run_worker(
+            measurement="Scope",
+            gds_ip="mock",
+            gds_port=1234,
+            prologix_ip=None,
+            gpib_address=None,
+            channel=3,
+        )
+        self.assertFalse(self.errors)
+        np.testing.assert_allclose(data.data, [-10, -30, -12])
+        self.assertEqual(data.get_units(), "mV")
+        self.assertEqual(
+            data.get_prop("scope_identification"), scope.identification
+        )
+        self.assertEqual(
+            self.events,
+            [
+                ("configure", 0.01, 0, 0.001),
+                ("power", -10),
+                ("frequency", 5e9),
+                ("rf", True),
+                ("capture", 5e9),
+                ("frequency", 6e9),
+                ("capture", 6e9),
+                ("frequency", 7e9),
+                ("capture", 7e9),
+                ("rf", False),
+                ("scope.close",),
+            ],
+        )
+
+    def test_scope_partial_on_failure_or_cancel(self):
+        scope = self.scope_fixture()
+        args = dict(measurement="Scope", gds_ip="mock", gds_port=1234)
+        read = scope.waveform.side_effect
+        for case in ["clip", "bad duration", "nonfinite", "timeout", "cancel"]:
+            with self.subTest(case=case):
+                self.powers = iter(["-8", "-10", "-20"])
+
+                def capture():
+                    if case == "timeout" and self.frequency == 6e9:
+                        raise TimeoutError("scope timeout")
+                    trace = read()
+                    if self.frequency == 6e9:
+                        if case == "clip":
+                            trace.set_prop("clipped", True)
+                        elif case == "bad duration":
+                            trace.get_prop("waveform_header")[
+                                "Sampling Period"
+                            ] = 1
+                        elif case == "nonfinite":
+                            trace.data[0] = np.nan
+                        elif case == "cancel":
+                            self.worker.stop()
+                    return trace
+
+                scope.waveform.side_effect = capture
+                data = self.run_worker(**args)
+                self.assertEqual(data.get_prop("rf_status"), "off")
+                self.assertEqual(
+                    self.events[-2:], [("rf", False), ("scope.close",)]
+                )
+                self.assertEqual(
+                    data.get_prop("status"),
+                    "canceled" if case == "cancel" else "error",
+                )
+                self.assertEqual(len(data.data), 2 if case == "cancel" else 1)
+        self.events.clear()
+        scope.configure.side_effect = ValueError("wrong input impedance")
+        data = self.run_worker(**args)
+        self.assertNotIn(("rf", True), self.events)
+        self.assertEqual(data.get_prop("status"), "error")
+        self.assertIn("impedance", self.errors[0])
 
     def test_direct_measurement_records_source_power_and_path(self):
         data = self.run_worker(rf_path="Direct", stop_Hz=9e9)

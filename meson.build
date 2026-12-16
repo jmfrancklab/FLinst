@@ -79,6 +79,7 @@ py.install_sources(files([
     'Instruments/serial_instrument.py',
     'Instruments/HP8672A.py',
     'Instruments/gds.py',
+    'Instruments/gds3504_eth.py',
     'Instruments/logobj.py',
     'Instruments/nmr_signal_gui.py',
     'Instruments/__init__.py',

@@ -1,14 +1,14 @@
 # MWreflect
 
-MWreflect displays raw reflected power in dBm versus frequency. It uses the
-Mini-Circuits **SSG-5N9G-RC over USB HID** and a **Gigatronics 8541C / 80401A
-over Prologix Ethernet–GPIB**. The GUI follows MWtune and runs without the
+MWreflect sweeps a Mini-Circuits **SSG-5N9G-RC over USB HID** and displays
+Gigatronics **8541C/80401A** power in dBm over Prologix Ethernet–GPIB or
+HP **423A** detector voltage in mV using a **GDS-3504** over Ethernet. The GUI follows MWtune and runs without the
 instrument-control server or SpinCore's compiled extension. It does not
 measure phase or calibrated S11, normalize traces, or fit Q.
 
 ## Measurement setup
 
-Select **Gigatronics 8541C/80401A** and an RF path before acquisition:
+Open **Settings** and select a measurement device and an RF path:
 
 | RF path | Rated band | Allowed sweep |
 | --- | --- | --- |
@@ -20,16 +20,24 @@ Changing the RF path preserves the entered frequencies. An incompatible
 range disables acquisition and shows the allowed limits. The worker also
 checks these limits before connecting or enabling RF.
 
-Direct measurements display **Source power / dBm** without a resonance
-marker. Only traces matching the selected measurement device and RF path
+Direct Gigatronics measurements display **Source power / dBm**. Direct
+measurements on either device omit the resonance marker. Only traces matching the selected measurement device and RF path
 are plotted; **Save Data** still saves all retained traces, including their
 RF paths and rated/allowed bands.
 
-**GDS-3504 + HP 423A** currently shows a disabled scope-settings preview
-and **Calibrate Detector…** button. Scope acquisition and calibration are
-not implemented yet. The selected detector path limits source power to
-**+17 dBm**; the Gigatronics path retains its **+20 dBm** ceiling. Selecting
-either device makes no instrument connection.
+For **GDS-3504 + HP 423A**, enter the scope endpoint as described in the
+Ethernet bench check below. Connect the HP 423A output to the selected
+channel with a BNC cable. Choose the detector polarity from the physical
+unit (standard negative or positive Option 003). Select a fixed vertical
+scale, offset and observation time. **Re-Capture** and **Repeat** verify the
+scope configuration before enabling RF, wait for settling at each frequency,
+then average a fresh waveform. Clipping, invalid records or communication
+errors end the sweep and retain completed points.
+
+The plot uses polarity-corrected mV. HDF5 stores the signed mean voltage
+in mV and the selected polarity with each trace. Source power is limited to
+**+17 dBm** for the detector and **+20 dBm** for Gigatronics. Detector
+calibration will be available in a later batch.
 
 ## Installation without SpinCore
 
@@ -119,6 +127,33 @@ Reload the rules and reconnect the USB cable. These rules grant access to
 the active local desktop user; remote sessions may need the administrator's
 group-based permissions. The rules have not yet been tested on a Linux bench.
 
+## GDS-3504 Ethernet bench check
+
+Enable the scope's Socket Server and enter its IP and Current Port as
+`gds_ip` and `gds_port` in `[network_params]` of `active.ini`.
+From that directory, use the standalone driver to check identification:
+
+```python
+from configparser import ConfigParser
+from Instruments.gds3504_eth import GDS3504
+
+config = ConfigParser()
+config.read("active.ini")
+net = config["network_params"]
+with GDS3504(net["gds_ip"], net.getint("gds_port")) as scope:
+    print(scope.identification)
+```
+
+For a voltage check, connect a known DC level to CH1. In the same
+`with` block, call `scope.configure()` for 1 MΩ, DC coupling, 10 mV/div
+and 1 ms/div, then `trace = scope.waveform()`. Compare
+`trace.data.mean()` in volts with the applied level. Check zero and both
+polarities within the display range, then repeat with a nonzero
+`scope.offset_V`. Check `trace.get_prop("clipped")` before using the mean.
+Waveform decoding follows the [GDS-3000 programming manual, pp. 26–27][gds].
+
+[gds]: https://product.texio.co.jp/uploads/GDS-3000_pm_20240305.pdf
+
 ## Connection-only check
 
 From the same directory containing `active.ini`, run:
@@ -174,9 +209,8 @@ protect against an externally enabled source or a different RF setup.
 4. Select the RF path, then enter frequency limits and source power. The
    editable starting defaults are 101 points and 10 ms additional settling.
    Each frequency is rounded to the source's [1 Hz resolution][source].
-   **Frequency step /
-   Hz**, beside **Points**, shows mean spacing rounded to whole Hz.
-   Editing either updates
+   **Step**, beside **Points**, shows mean spacing in Hz, kHz, or MHz.
+   Changing units preserves the grid. Editing the step or point count updates
    the other, preserving both endpoints. Values are clamped to at least
    1 Hz and 2 points; the 100001-point limit can require a larger minimum
    step (for example, 40000 Hz across 5–9 GHz). Individual rounded spacings
@@ -218,7 +252,8 @@ cause a reported timeout and requires bench investigation.
 
 **Save Data** exports all retained traces through `nddata.hdf5_write` into
 separate nodes `sweep_001`, `sweep_002`, and so on, oldest first. Each node has
-its frequency axis in Hz, reflected power in dBm, settings, instrument
+its frequency axis in Hz, meter power in dBm or signed scope voltage in mV,
+settings, instrument
 identification, UTC timestamps, completion status, errors, and RF-off status.
 The automatically selected source serial is stored in
 `source_identification`. The sensor model is a

@@ -45,6 +45,8 @@ class TestReflectionGUI(unittest.TestCase):
             ),
             mock.patch.object(gui, "PROLOGIX_IP", "test.invalid"),
             mock.patch.object(gui, "GIGATRONICS_ADDRESS", 13),
+            mock.patch.object(gui, "GDS_IP", ""),
+            mock.patch.object(gui, "GDS_PORT", 0),
             mock.patch.object(qt6w.QMessageBox, "warning"),
         ]:
             patcher.start()
@@ -89,7 +91,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertFalse(self.bench.events)
         self.assertFalse(self.window.draw_button.isEnabled())
         self.assertFalse(self.window.stop_button.isEnabled())
-        self.assertEqual(len(self.window.findChildren(qt6w.QLineEdit)), 8)
+        self.assertEqual(len(self.window.findChildren(qt6w.QLineEdit)), 7)
         # Sweep and scope fields only; no editable connection entries.
         self.assertIsNone(self.window.rf_path_combo.currentData())
         self.assertFalse(self.window.scope_box.isVisible())
@@ -100,6 +102,9 @@ class TestReflectionGUI(unittest.TestCase):
             self.window.axes.get_ylabel(), "Reflected power / dBm"
         )
         self.assertEqual(self.window.axes.xaxis.label.get_color(), "white")
+        self.assertFalse(self.window.measurement_combo.isVisible())
+        QTest.keyClick(self.window.settings_button, gui.qt6c.Qt.Key_Space)
+        self.assertTrue(self.window.measurement_combo.isVisible())
         self.window.measurement_combo.setFocus()
         for control in [
             self.window.rf_path_combo,
@@ -172,8 +177,11 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertTrue(self.window.draw_button.isEnabled())
         self.assertFalse(self.bench.events)
 
-    def test_scope_preview_limits_power_and_never_starts_acquisition(self):
+    def test_unconfigured_scope_limits_power_and_never_starts_acquisition(
+        self,
+    ):
         self.enter_settings()
+        self.window.settings_button.click()
         self.window.textbox_power.setText("20")
         self.window.measurement_combo.setCurrentIndex(1)
         self.assertTrue(self.window.scope_box.isVisible())
@@ -182,15 +190,16 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertIn("+17 dBm", self.window.settings_error)
         self.window.textbox_power.setText("17")
         self.assertTrue(self.window.textbox_power.hasAcceptableInput())
-        self.assertIn("not available", self.window.settings_error)
+        self.assertIn("gds_port", self.window.settings_error)
         self.assertFalse(self.window.draw_button.isEnabled())
         self.assertFalse(self.window.repeat_button.isEnabled())
         self.assertFalse(self.window.calibration_button.isEnabled())
         self.assertEqual(self.window.scope_channel.currentText(), "CH1")
         self.assertEqual(self.window.scope_scale.currentData(), 0.01)
-        self.assertEqual(self.window.scope_observation.value(), 10)
+        self.assertEqual(self.window.scope_observation.currentData(), 10)
         self.assertEqual(
-            self.window.axes.get_ylabel(), "Detector voltage / mV"
+            self.window.axes.get_ylabel(),
+            "Detector voltage (polarity corrected) / mV",
         )
         self.window.on_recapture()
         self.window.on_repeat()
@@ -199,6 +208,47 @@ class TestReflectionGUI(unittest.TestCase):
         self.window.measurement_combo.setCurrentIndex(0)
         self.window.textbox_power.setText("20")
         self.assertTrue(self.window.draw_button.isEnabled())
+
+    def test_scope_plot_and_hdf5_preserve_the_measured_sign(self):
+        self.bench.scope_fixture()
+        self.enterContext(mock.patch.object(gui, "GDS_IP", "mock"))
+        self.enterContext(mock.patch.object(gui, "GDS_PORT", 1234))
+        self.enterContext(mock.patch.object(gui, "PROLOGIX_IP", None))
+        self.enter_settings()
+        self.window.measurement_combo.setCurrentIndex(1)
+        self.window.draw_button.click()
+        self.assertFalse(self.window.scope_box.isEnabled())
+        self.wait_until(lambda: self.window.worker is None)
+        np.testing.assert_allclose(
+            self.window.trace_lines[-1].get_ydata(), [10, 30, 12]
+        )
+        self.assertIn("5 GHz, 10.000 mV", self.window.minimum_text.get_text())
+        self.window.scope_polarity.setCurrentIndex(1)
+        self.bench.powers = iter(["8", "2", "7"])
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.worker is None)
+        self.assertIn("6 GHz, 2.000 mV", self.window.minimum_text.get_text())
+        np.testing.assert_allclose(
+            self.window.trace_lines[-2].get_ydata(), [10, 30, 12]
+        )
+        destination = pathlib.Path(self.directory.name) / "detector.h5"
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getSaveFileName",
+            return_value=(str(destination), ""),
+        ):
+            self.window.save_file("data")
+        loaded = nddata_hdf5(
+            "detector.h5/sweep_001", directory=self.directory.name
+        )
+        np.testing.assert_allclose(loaded.data, [-10, -30, -12])
+        self.assertEqual(loaded.get_units(), "mV")
+        self.assertEqual(
+            loaded.get_prop("acq_params")["detector_polarity"], -1
+        )
+        self.assertEqual(
+            loaded.get_prop("acq_params")["impedance_ohm"], 1000000
+        )
 
     def test_direct_trace_has_no_resonance_marker_and_keeps_path_metadata(
         self,
@@ -786,6 +836,22 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.window.spinbox_step.value(), 2e7)
         self.window.textbox2.setText("6")
         self.assertEqual(self.window.spinbox_step.value(), 1e7)
+
+    def test_step_units_preserve_grid_and_one_hz_resolution(self):
+        self.enter_settings()
+        self.window.textbox2.setText("5.002000002")
+        step = self.window.spinbox_step
+        for unit, expected in [("kHz", 1000.001), ("MHz", 1.000001)]:
+            self.window.step_unit.setCurrentText(unit)
+            self.assertAlmostEqual(step.value(), expected)
+            self.assertEqual(self.window.spinbox_points.value(), 3)
+        step.setValue(0.500001)
+        self.assertEqual(self.window.spinbox_points.value(), 5)
+        self.window.textbox2.setText("5.000000002")
+        step.setValue(0)
+        self.assertEqual(step.value(), 0.000001)
+        self.window.step_unit.setCurrentText("Hz")
+        self.assertEqual(step.text(), "1")
 
     def test_captures_reuse_main_source_and_leave_usb_for_context_exit(self):
         self.window.source = self.bench.source
