@@ -1,41 +1,18 @@
 import importlib.util
 import pathlib
-import sys
-import types
 import unittest
 
 import numpy as np
 
-# {{{ Provide minimal stub modules to satisfy relative imports in HP6623A.
-#     The test uses these shims to load the descriptor without importing
-#     optional dependencies from the Instruments package.
-instruments_pkg = types.ModuleType("Instruments")
-instruments_pkg.__path__ = []
-sys.modules["Instruments"] = instruments_pkg
-
-gpib_eth_module = types.ModuleType("Instruments.gpib_eth")
-gpib_eth_module.gpib_eth = object
-sys.modules["Instruments.gpib_eth"] = gpib_eth_module
-
-log_inst_module = types.ModuleType("Instruments.log_inst")
-log_inst_module.logger = types.SimpleNamespace(
-    debug=lambda *args, **kwargs: None
-)
-sys.modules["Instruments.log_inst"] = log_inst_module
-# }}}
-
-# {{{ Load the channel_property descriptor directly to avoid package import
-#     side effects.  This isolates the descriptor implementation so the tests
-#     can run in environments without hardware driver dependencies.
-module_path = (
-    pathlib.Path(__file__).resolve().parents[1] / "Instruments" / "HP6623A.py"
-)
+# {{{ Load the descriptor without importing hardware drivers.
 spec = importlib.util.spec_from_file_location(
-    "Instruments.HP6623A", module_path
+    "channel_property",
+    pathlib.Path(__file__).resolve().parents[2]
+    / "Instruments/channel_property.py",
 )
-HP6623A_module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(HP6623A_module)
-channel_property = HP6623A_module.channel_property
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+channel_property = module.channel_property
 # }}}
 
 

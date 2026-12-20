@@ -14,9 +14,19 @@ Currently supported instruments include:
 
 ## Note on installation
 
+For the standalone reflected-power GUI, see [MWreflect](agent_plans/MWreflect.md).
+Install it without compiling SpinCore with:
+
+```bash
+python -m pip install . --config-settings=setup-args=-Denable_spincore_pp=false
+FLInst MWreflect
+```
+
 We assume you've followed the development install of pySpecData (which is required).  This gives most of the installation packages you need.
 
 You will **also** need: ``conda install -y -c conda-forge gxx_win-64 swig`` to provide the mingw c++ compiler.
+
+See [Running tests](tests/README.md) for offline and instrument tests.
 
 ## note on SpinCore package:
 
