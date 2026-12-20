@@ -17,7 +17,8 @@ from pyspecdata import nddata
 class ReflectionWorker(qt6c.QThread):
     """Create once per sweep; call stop() from the GUI to cancel.
 
-    progress emits an independent nddata snapshot and the requested count.
+    progress emits new points as an independent nddata batch and the running
+    point count. The first and last points are published immediately.
     result emits the final (possibly empty or incomplete) trace, after
     cleanup. It emits None only if trace allocation fails. failed includes
     acquisition and cleanup errors. Wait for QThread.finished before
@@ -45,6 +46,7 @@ class ReflectionWorker(qt6c.QThread):
         settling_ms=10.0,
         parent=None,
     ):
+        """Validate sweep settings and build the frequency grid."""
         super().__init__(parent)
         self.source = source
         if not 5e9 <= start_Hz < stop_Hz <= 9e9:
@@ -77,7 +79,6 @@ class ReflectionWorker(qt6c.QThread):
             "frequency_resolution_Hz": 1.0,
             "meter_trigger": "TR2",
             "meter_averaging": "auto",
-            "gpib_read_timeout_ms": 3000,
         }
         self.cancel = Event()
 
@@ -99,6 +100,7 @@ class ReflectionWorker(qt6c.QThread):
             )
 
     def run(self):
+        """Acquire one sweep and publish its final trace after RF cleanup."""
         source = meter = connection = data = None
         count = 0
         errors = []
@@ -120,7 +122,8 @@ class ReflectionWorker(qt6c.QThread):
             if self.cancel.is_set():
                 return
 
-            # {{{ Import drivers only when an explicitly requested sweep runs.
+            # {{{ Open the controller and identify the bench meter before
+            #     changing source settings or enabling RF.
             from Instruments.gpib_eth import prologix_connection
             from Instruments.gigatronics import gigatronics
 
@@ -140,7 +143,6 @@ class ReflectionWorker(qt6c.QThread):
                 self.settings["prologix_ip"],
                 self.settings["prologix_port"],
             )
-            connection.socket.sendall(b"++read_tmo_ms 3000\r")
             meter = gigatronics(connection, self.settings["gpib_address"])
             meter.write("TR0")
             meter.write("*IDN?")
@@ -176,6 +178,10 @@ class ReflectionWorker(qt6c.QThread):
                 raise ValueError("Source power readback differs from request")
             # }}}
 
+            # {{{ Update the source and sensor correction before each trigger.
+            #     Commit a point only after both the reading and status pass.
+            published = 0
+            last_progress = monotonic()
             for index, frequency in enumerate(self.frequencies):
                 if self.cancel.is_set():
                     break
@@ -195,19 +201,23 @@ class ReflectionWorker(qt6c.QThread):
                 if self.cancel.wait(self.settings["settling_ms"] / 1000):
                     break
                 meter.write("TR2")
-                # Read once: read_power() retries could conceal a bad reading.
-                response = meter.readline()
-                if not response.isascii() or "_" in response:
-                    raise ValueError(
-                        f"Malformed reflected power: {response!r}"
-                    )
-                power = float(response)
-                if not np.isfinite(power) or power == -999.9:
-                    raise ValueError(f"Invalid reflected power: {response!r}")
+                power = meter.read_power()
+                if power == -999.9:
+                    raise ValueError("Gigatronics returned invalid power")
                 self.check_meter(meter)
                 data.data[index] = power
                 count += 1
-                self.progress.emit(data["frequency", :count].C, len(data.data))
+                # {{{ Queue only points acquired since the last notification.
+                #     Batch fast readings to give the GUI time to draw.
+                now = monotonic()
+                if count in (1, len(data.data)) or now - last_progress >= 0.1:
+                    self.progress.emit(
+                        data["frequency", published:count].C, count
+                    )
+                    published = count
+                    last_progress = now
+                # }}}
+            # }}}
         except Exception as error:
             errors.append(
                 "\n".join([str(error)] + getattr(error, "__notes__", []))

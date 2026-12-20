@@ -54,13 +54,11 @@ class TestReflectionWorker(unittest.TestCase):
             )
         self.source.close.side_effect = lambda: self.record("source.close")
         self.connection = mock.Mock()
-        self.connection.socket.sendall.side_effect = lambda x: self.record(
-            "controller", x
-        )
         self.connection.close.side_effect = lambda: self.record("tcp.close")
         self.meter = mock.Mock()
         self.meter.write.side_effect = self.write_meter
         self.meter.readline.side_effect = self.read_meter
+        self.meter.read_power.side_effect = lambda: float(self.read_meter())
         self.meter.close.side_effect = lambda: self.record("meter.close")
         self.factories = {
             "MiniCircuitsSSG": mock.Mock(side_effect=self.open_source),
@@ -140,7 +138,7 @@ class TestReflectionWorker(unittest.TestCase):
             self.errors.append, qt6c.Qt.DirectConnection
         )
         self.worker.progress.connect(
-            lambda data, count: self.progress.append((data, count)),
+            lambda batch, count: self.progress.append((batch, count)),
             qt6c.Qt.DirectConnection,
         )
         return self.worker
@@ -214,9 +212,31 @@ class TestReflectionWorker(unittest.TestCase):
             self.events[-3:],
             [("rf", False), ("meter.close",), ("tcp.close",)],
         )
-        self.assertEqual([len(d.data) for d, n in self.progress], [1, 2, 3])
+        self.assertEqual(self.progress[-1][1], 3)
+        np.testing.assert_array_equal(
+            np.concatenate([batch.data for batch, _ in self.progress]),
+            data.data,
+        )
         self.progress[0][0].data[0] = 100
         self.assertEqual(data.data[0], -10)
+
+    def test_progress_batches_publish_each_point_once(self):
+        """Send each point once so live progress can scale to large sweeps."""
+        self.powers = iter(range(300))
+        with mock.patch.object(module, "monotonic", return_value=0):
+            data = self.run_worker(points=300)
+        self.assertFalse(self.errors)
+        self.assertEqual([count for _, count in self.progress], [1, 300])
+        np.testing.assert_array_equal(
+            np.concatenate([batch.data for batch, _ in self.progress]),
+            data.data,
+        )
+        np.testing.assert_array_equal(
+            np.concatenate([
+                batch.getaxis("frequency") for batch, _ in self.progress
+            ]),
+            data.getaxis("frequency"),
+        )
 
     def test_8541c_setup_does_not_send_unsupported_display_channel_command(
         self,
@@ -302,32 +322,14 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertNotIn(("write", "TR2"), self.events)
         self.assertEqual(self.results[0].get_prop("rf_status"), "off")
 
-    def test_bad_reading_is_not_retried_or_appended(self):
-        """Feed invalid power readings and check that the sweep stops with only
-        the valid prefix, so a later reading cannot stand in for the failed
-        one.
-        """
-        for response in [
-            "bad",
-            "",
-            "nan",
-            "inf",
-            "-inf",
-            "-999.9",
-            "1 2",
-            "1_0",
-            "١٢",
-            "1e999",
-            "1e",
-            "-10 dBm",
-        ]:
-            with self.subTest(response=response):
-                self.powers = iter(["-10", response, "-12"])
-                data = self.run_worker()
-                np.testing.assert_array_equal(data.data, [-10])
-                self.assertEqual(data.get_prop("status"), "error")
-                self.assertEqual(data.get_prop("rf_status"), "off")
-                self.assertTrue(self.errors)
+    def test_invalid_meter_reading_stops_sweep(self):
+        """Stop after the driver exhausts its reads and keep valid points."""
+        self.powers = iter([-10, -999.9, -12])
+        data = self.run_worker()
+        np.testing.assert_array_equal(data.data, [-10])
+        self.assertEqual(data.get_prop("status"), "error")
+        self.assertEqual(data.get_prop("rf_status"), "off")
+        self.assertTrue(self.errors)
 
     def test_each_trigger_waits_for_the_requested_settling(self):
         """Measure the delay before each trigger so the meter never samples

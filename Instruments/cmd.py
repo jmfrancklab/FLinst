@@ -1,7 +1,9 @@
 import sys
+from pkgutil import resolve_name
 
 
 def set_field(arg):
+    """Set the XEPR field after checking the existing field limits."""
     from Instruments.XEPR_eth import xepr
 
     with xepr() as x:
@@ -14,33 +16,22 @@ def set_field(arg):
 
 
 def cmd():
-    # {{{ Launch MWreflect before importing legacy command dependencies.
-    # CODEX: NO -- this is a hacked carve-out for mwreflect NOT PERMITTED!!
-    if len(sys.argv) > 1 and sys.argv[1] == "MWreflect":
-        from Instruments.microwave_reflection_gui import main
-
-        return main(*sys.argv[2:])
-    # }}}
-    import Instruments.instrument_control_server
-    import Instruments.just_quit
-    import SpinCore_pp
-    import Instruments.microwave_tuning_gui
-    import Instruments.nmr_signal_gui
-
+    """Dispatch the selected FLInst subcommand with its CLI arguments."""
+    # {{{ Resolve the selected entry point at dispatch so command modules
+    #     can have independent dependencies.
     cmds = {
-        "NMRsignal": Instruments.nmr_signal_gui.main,
-        "MWtune": Instruments.microwave_tuning_gui.main,
-        "server": Instruments.instrument_control_server.main,
-        "quitServer": Instruments.just_quit.main,
-        "setField": set_field,
-        "calcVD": SpinCore_pp.calc_vdlist.print_tempo_vdlist,
+        "NMRsignal": "Instruments.nmr_signal_gui:main",
+        "MWtune": "Instruments.microwave_tuning_gui:main",
+        "server": "Instruments.instrument_control_server:main",
+        "quitServer": "Instruments.just_quit:main",
+        "setField": f"{__name__}:set_field",
+        "calcVD": "SpinCore_pp.calc_vdlist:print_tempo_vdlist",
+        "MWreflect": "Instruments.microwave_reflection_gui:main",
     }
-    if len(sys.argv) < 2 or sys.argv[1] not in cmds.keys():
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         raise ValueError(
             "I don't know what you're talking about, the "
-            "sub-commands are:\n\n\t" + "\n\t".join([*cmds, "MWreflect"])
+            "sub-commands are:\n\n\t" + "\n\t".join(cmds)
         )
-    elif len(sys.argv) == 2:
-        cmds[sys.argv[1]]()
-    elif len(sys.argv) > 2:
-        cmds[sys.argv[1]](*sys.argv[2:])
+    resolve_name(cmds[sys.argv[1]])(*sys.argv[2:])
+    # }}}

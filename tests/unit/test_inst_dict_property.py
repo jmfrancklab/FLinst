@@ -23,6 +23,7 @@ with mock.patch.dict(
     sys.modules,
     {"Instruments": instruments_pkg, "Instruments.HP6623A": hp_module},
 ):
+    sys.modules.pop("Instruments.shim_current_mapping", None)
     inst_dict_property_module = importlib.import_module(
         "Instruments.inst_dict_property"
     )

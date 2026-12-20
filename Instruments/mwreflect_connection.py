@@ -4,6 +4,7 @@ import traceback
 
 
 def main():
+    """Report source and meter identity and return a process exit status."""
     # {{{ Reuse the GUI's active.ini configuration without creating a window.
     from Instruments.microwave_reflection_gui import (
         PROLOGIX_IP,

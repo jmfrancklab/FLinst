@@ -51,7 +51,7 @@ A connected source is now required to launch. The meter connects on capture.
 ## Connections and USB access
 
 Edit `[network_params]` in `active.ini` in the directory from which you
-launch the application. The supplied `examples/active.ini` contains:
+launch the application. For example, the reflection bench used:
 
 ```ini
 [network_params]
@@ -70,7 +70,8 @@ A missing file or missing IP/address leaves
 acquisition disabled; malformed integer settings cause a startup error.
 Reading this file does not import SpinCore or connect to instruments.
 
-For the supplied configuration, launch from the repository's examples:
+After setting the bench addresses in `examples/active.ini`, launch from the
+repository's examples directory:
 
 ```bash
 cd examples
@@ -175,18 +176,22 @@ closed with a best-effort RF-off command; restart MWreflect to reconnect
 after a USB failure. Prologix initialization uses the existing controller setup,
 including interface clear (`++ifc`); use a dedicated controller during a run.
 The worker selects sensor A, CW/log power, automatic averaging, and disables
-relative power and offsets. It checks the meter's error status and stops
-on malformed, nonfinite, sentinel, or failed readings. It never restarts
-automatically after an error.
+relative power and offsets. The Gigatronics driver checks the standard
+reply format and repeats the read on an incomplete or invalid reply.
+The worker checks the meter's error status and stops when a reading fails.
+It never restarts automatically after an error.
 
 The last six traces, including a partial sweep, remain in memory with their
-own frequency grids. Older traces fade; interrupted/failed traces are dashed.
+own frequency grids. During acquisition the display receives batches of new
+points and draws up to 2000 points per trace. Finished and interrupted
+sweeps retain all measured points. Older traces fade and interrupted or
+failed traces are dashed.
 Only the latest complete trace has a minimum marker. An endpoint minimum
 is explicitly marked as unresolved. Displayed sweep time includes connection
 setup, measurement, and cleanup; the additional settling setting alone does
-not determine refresh speed. The controller read timeout is 3 seconds and
-the existing Prologix socket read timeout is 5 seconds per read. Slow full
-averaging can cause a reported timeout.
+not determine refresh speed. The worker uses the controller's configured
+GPIB read timeout and the existing Prologix socket read timeout of 5 seconds
+per read. Slow full averaging can cause a reported timeout.
 
 ## Saving and preferences
 

@@ -6,8 +6,8 @@ import sys
 import types
 import unittest
 from unittest import mock
+import Instruments.gpib_eth as gpib_driver
 import test_minicircuits_ssg as source_tests
-import test_gpib_eth_reflection as gpib_tests
 
 
 class TestReflectionConnection(unittest.TestCase):
@@ -36,11 +36,11 @@ class TestReflectionConnection(unittest.TestCase):
                     "Instruments": types.ModuleType("Instruments"),
                     self.config.__name__: self.config,
                     "Instruments.minicircuits_ssg": source_tests.driver,
-                    "Instruments.gpib_eth": gpib_tests.driver,
+                    "Instruments.gpib_eth": gpib_driver,
                 },
             ),
             mock.patch.object(
-                gpib_tests.driver.socket, "socket", return_value=self.socket
+                gpib_driver.socket, "socket", return_value=self.socket
             ),
         ]:
             patcher.start()

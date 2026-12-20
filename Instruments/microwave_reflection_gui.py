@@ -6,15 +6,18 @@ under a public-domain license.
 
 import sys
 import configparser
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import numpy as np
 import PySide6.QtCore as qt6c
 import PySide6.QtWidgets as qt6w
 import PySide6.QtGui as qt6g
 import matplotlib.backends.backend_qtagg as mqt6ag
 from matplotlib.figure import Figure
 from matplotlib.ticker import AutoLocator
+
+LIVE_PLOT_POINTS = 2000
 
 # {{{ Read connections from the working directory, as MWtune does, without
 #     importing SpinCore. Missing settings leave acquisition disabled.
@@ -34,6 +37,7 @@ class SamplingSpinBox(qt6w.QDoubleSpinBox):
     """Clamp typed out-of-range values instead of Qt's fallback minimum."""
 
     def fixup(self, text):
+        """Clamp a typed value to the displayed limits using Qt's locale."""
         value, valid = self.locale().toDouble(text)
         if not valid or not isfinite(value):
             value = self.value()
@@ -42,13 +46,17 @@ class SamplingSpinBox(qt6w.QDoubleSpinBox):
 
 
 class ReflectionWindow(qt6w.QMainWindow):
+    """Run sweeps on a worker thread and display or export retained traces."""
+
     def __init__(self, source, parent=None):
+        """Build an idle window using a source owned by the caller."""
         self.source = source
         qt6w.QMainWindow.__init__(self, parent)
         self.setWindowTitle("MWreflect — resonator reflection")
         self.setGeometry(20, 20, 1500, 800)
         self.worker = None
         self.data = None
+        self.live_data = None
         self.traces = []
         self.repeating = False
         self.closing = False
@@ -91,6 +99,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.textbox1.setFocus()
 
     def on_textchange(self):
+        """Update sweep controls and preview valid frequency limits."""
         self.on_sampling_edit()
         self.update_controls()
         if (
@@ -119,6 +128,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.canvas.draw_idle()
 
     def on_sampling_edit(self):
+        """Keep the point count and mean step consistent with the endpoints."""
         if not all(
             w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
         ):
@@ -146,12 +156,16 @@ class ReflectionWindow(qt6w.QMainWindow):
         # }}}
 
     def on_power_edit(self):
+        """Round valid source power to the instrument's 0.1 dBm resolution."""
         if self.textbox_power.hasAcceptableInput():
             self.textbox_power.setText(
                 f"{float(self.textbox_power.text()):.1f}"
             )
 
     def update_controls(self):
+        """Enable only the actions permitted by the sweep state and inputs."""
+        # {{{ Between repeats the worker is briefly absent, but the settings
+        #     and retained traces must stay locked until repetition stops.
         busy = self.worker is not None or self.repeating or self.closing
         valid_range = all(
             w.hasAcceptableInput() for w in [self.textbox1, self.textbox2]
@@ -183,8 +197,10 @@ class ReflectionWindow(qt6w.QMainWindow):
         ]:
             w.setEnabled(not busy)
         self.spinbox_step.setEnabled(valid_range and not busy)
+        # }}}
 
     def on_reset_screen(self):
+        """Clear retained traces and reset the idle plot and progress bar."""
         if self.worker is not None or self.repeating:
             return
         self.traces.clear()
@@ -203,6 +219,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             )
 
     def save_file(self, kind):
+        """Export the retained data or the plot to a user-selected path."""
         if self.worker is not None or self.repeating or not self.traces:
             return
         title, file_filter, suffixes = {
@@ -258,12 +275,14 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.statusBar().showMessage(f"Saved {destination}", 5000)
 
     def on_repeat(self):
+        """Start successive sweeps using the current sweep settings."""
         if not self.repeat_button.isEnabled():
             return
         self.repeating = True
         self.on_recapture()
 
     def on_recapture(self):
+        """Start a worker for the current settings and wire up its signals."""
         if self.worker is not None or self.closing:
             return
         try:
@@ -314,6 +333,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         worker.start()
 
     def on_stop(self):
+        """Cancel repetition and request that the active worker stop."""
         self.repeating = False
         self.repeat_timer.stop()
         if self.worker is not None:
@@ -324,17 +344,35 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.update_controls()
 
     @qt6c.Slot(object, int)
-    def on_progress(self, data, requested):
-        self.set_trace(data)
-        self.progress_bar.setValue(len(data.data))
+    def on_progress(self, batch, count):
+        """Add new points to the live preview and update the point count."""
+        # {{{ Accumulate batches in a fixed-size buffer. Draw at most 2000
+        #     points ending at the latest reading. The final trace is full.
+        if self.live_data is None:
+            from pyspecdata import nddata
+
+            self.live_data = (
+                nddata(np.empty(self.progress_bar.maximum()), "frequency")
+                .setaxis("frequency", self.worker.frequencies.copy())
+                .set_units("frequency", batch.get_units("frequency"))
+                .set_units(batch.get_units())
+                .copy_props(batch)
+            )
+        self.live_data["frequency", count - len(batch.data) : count] = batch
+        stride = ceil(count / LIVE_PLOT_POINTS)
+        self.set_trace(
+            self.live_data["frequency", (count - 1) % stride : count : stride]
+        )
+        # }}}
+        self.progress_bar.setValue(count)
         if not self.worker.cancel.is_set():
             self.status_text.setText(
-                f"Acquiring: {len(data.data)} / {requested} points"
+                f"Acquiring: {count} / {self.progress_bar.maximum()} points"
             )
 
     @qt6c.Slot(object)
     def set_trace(self, data):
-        # Keep at most six traces, including the current partial sweep.
+        """Update the working trace while retaining up to six sweeps."""
         if data is not None and len(data.data):
             if not self.traces:
                 self.axes.yaxis.set_major_locator(AutoLocator())
@@ -347,6 +385,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.regen_plots()
 
     def update_elapsed(self):
+        """Show the current sweep time and the previous sweep's duration."""
         if self.worker is not None:
             message = f"Sweep: {self.sweep_clock.elapsed() / 1000:.1f} s"
             if self.last_elapsed is not None:
@@ -359,13 +398,17 @@ class ReflectionWindow(qt6w.QMainWindow):
 
     @qt6c.Slot(str)
     def on_failure(self, message):
+        """Record the failure for display when the worker finishes."""
         self.acquisition_error = message
 
     @qt6c.Slot()
     def on_finished(self):
-        # Keep the worker alive and controls locked until cleanup has finished.
+        """Retire the worker and handle a pending close or repeat."""
+        # {{{ A failed sweep stops repetition and keeps the error visible.
+        #     Stop and close events can still cancel a scheduled restart.
         self.worker.deleteLater()
         self.worker = None
+        self.live_data = None
         self.elapsed_timer.stop()
         self.last_elapsed = (
             self.data.get_prop("elapsed_s")
@@ -379,6 +422,8 @@ class ReflectionWindow(qt6w.QMainWindow):
             or self.data.get_prop("status") != "complete"
         ):
             self.repeating = False
+        if self.data is not None:
+            self.progress_bar.setValue(len(self.data.data))
         if self.acquisition_error:
             self.status_text.setText(
                 "Sweep failed — retained data may be incomplete. "
@@ -404,8 +449,10 @@ class ReflectionWindow(qt6w.QMainWindow):
         elif self.repeating:
             # Yield to queued Stop/close events before starting another worker.
             self.repeat_timer.start(0)
+        # }}}
 
     def closeEvent(self, event):
+        """Defer closing while the worker releases the instruments."""
         self.on_stop()
         if self.worker is not None:
             self.closing = True
@@ -414,6 +461,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         event.accept()
 
     def regen_plots(self):
+        """Redraw sweep history and mark the last complete trace's minimum."""
         self.axes.grid(self.grid_cb.isChecked())
         self.minimum_marker.set_data([], [])
         self.minimum_text.set_text("")
@@ -429,9 +477,19 @@ class ReflectionWindow(qt6w.QMainWindow):
                 upper = max(upper, self.worker.settings["stop_Hz"] / 1e9)
             if lower < upper:
                 self.axes.set_xlim(lower, upper)
+            preview = (
+                self.data is not None
+                and self.data.get_prop("status") == "in_progress"
+            )
             for index, data in enumerate(self.traces):
                 line = self.trace_lines[index - len(self.traces)]
-                line.set_data(data.getaxis("frequency") / 1e9, data.data)
+                stride = (
+                    ceil(len(data.data) / LIVE_PLOT_POINTS) if preview else 1
+                )
+                line.set_data(
+                    data.getaxis("frequency")[::stride] / 1e9,
+                    data.data[::stride],
+                )
                 line.set_alpha(
                     1
                     if index == len(self.traces) - 1
@@ -444,26 +502,30 @@ class ReflectionWindow(qt6w.QMainWindow):
                 )
             self.axes.relim()
             self.axes.autoscale_view(scalex=False)
+            # {{{ Partial traces remain visible, but only a complete sweep
+            #     provides the displayed minimum.
             for data in reversed(self.traces):
                 if data.get_prop("status") != "complete":
                     continue
-                frequency = data.getaxis("frequency") / 1e9
                 index = data.data.argmin()
+                frequency = data.getaxis("frequency")[index] / 1e9
                 power = data.data[index]
-                self.minimum_marker.set_data([frequency[index]], [power])
+                self.minimum_marker.set_data([frequency], [power])
                 label = (
-                    f"Latest complete minimum: {frequency[index]:.9g} GHz, "
+                    f"Latest complete minimum: {frequency:.9g} GHz, "
                     f"{power:.3f} dBm"
                 )
-                if index in [0, len(frequency) - 1]:
+                if index in [0, len(data.data) - 1]:
                     label += " (endpoint; resonance unresolved)"
                 self.minimum_text.set_text(label)
                 break
+            # }}}
         else:
             self.axes.set_yticks([])
         self.canvas.draw_idle()
 
     def create_main_frame(self):
+        """Build the plot, connection display, and sweep controls."""
         self.main_frame = qt6w.QWidget()
         self.dpi = 100
         self.fig = Figure((5.0, 4.0), dpi=self.dpi, layout="constrained")
@@ -525,6 +587,12 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.textbox1 = qt6w.QLineEdit()
         self.textbox2 = qt6w.QLineEdit()
         self.textbox_power = qt6w.QLineEdit()
+        # Match the ungrouped numeric format parsed by Python's float().
+        numeric_locale = qt6c.QLocale.c()
+        numeric_locale.setNumberOptions(
+            numeric_locale.numberOptions()
+            | qt6c.QLocale.NumberOption.RejectGroupSeparator
+        )
         for label, w, lower, upper, decimals in [
             ("Start / GHz", self.textbox1, 5.0, 9.0, 9),
             ("Stop / GHz", self.textbox2, 5.0, 9.0, 9),
@@ -532,7 +600,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         ]:
             validator = qt6g.QDoubleValidator(lower, upper, decimals, w)
             validator.setNotation(qt6g.QDoubleValidator.StandardNotation)
-            validator.setLocale(qt6c.QLocale.c())
+            validator.setLocale(numeric_locale)
             w.setValidator(validator)
             w.setPlaceholderText("Enter value")
             sweep_form.addRow(label, w)
@@ -649,6 +717,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             qt6w.QWidget.setTabOrder(first, second)
 
     def create_status_bar(self):
+        """Add the acquisition status, elapsed time, and point count."""
         self.status_text = qt6w.QLabel(
             "Enter frequency limits and power to acquire."
             if PROLOGIX_IP and GIGATRONICS_ADDRESS is not None
@@ -669,6 +738,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.statusBar().addPermanentWidget(self.progress_bar)
 
     def create_menu(self):
+        """Route File > Quit through the window's deferred close handler."""
         self.file_menu = self.menuBar().addMenu("&File")
         quit_action = qt6g.QAction("&Quit", self)
         quit_action.setShortcut("Ctrl+Q")
@@ -677,6 +747,7 @@ class ReflectionWindow(qt6w.QMainWindow):
 
 
 def main():
+    """Own the USB source for the event loop and wait for worker shutdown."""
     app = qt6w.QApplication(sys.argv)
     # {{{ Like MWtune, main owns the source for the window's lifetime.
     #     Importing HIDAPI here also keeps its macOS run loop alive.

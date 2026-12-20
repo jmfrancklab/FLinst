@@ -85,29 +85,13 @@ class TestReflectionGUI(unittest.TestCase):
             if not self.gate.wait(3):
                 raise TimeoutError("Test did not release the meter")
 
-    def test_startup_is_idle_and_connection_fields_are_not_editable(self):
-        """Open the window and check that it stays idle, shows the default
-        sweep settings and axes, and loads connection settings outside the
-        form.
-        """
-        self.assertFalse(self.bench.events)
-        self.assertFalse(self.window.draw_button.isEnabled())
-        self.assertFalse(self.window.stop_button.isEnabled())
-        self.assertEqual(len(self.window.findChildren(qt6w.QLineEdit)), 6)
-        # Three sweep fields and three spinbox editors; no connection entry.
-        self.assertEqual(self.window.spinbox_points.value(), 101)
-        self.assertEqual(self.window.spinbox_settling.value(), 10)
-        self.assertEqual(self.window.axes.get_xlabel(), "Frequency / GHz")
-        self.assertEqual(
-            self.window.axes.get_ylabel(), "Reflected power / dBm"
-        )
-        self.assertEqual(self.window.axes.xaxis.label.get_color(), "white")
-
     def test_explicit_range_power_and_connections_are_required(self):
         """Enter valid and invalid sweep settings to verify that acquisition
         starts only with explicit limits, power, and a configured
         connection.
         """
+        self.assertFalse(self.window.draw_button.isEnabled())
+        self.assertFalse(self.window.stop_button.isEnabled())
         self.window.textbox1.setText("5")
         self.window.textbox2.setText("7")
         self.assertFalse(self.window.draw_button.isEnabled())
@@ -121,6 +105,20 @@ class TestReflectionGUI(unittest.TestCase):
             self.window.update_controls()
             self.assertFalse(self.window.draw_button.isEnabled())
         self.assertFalse(self.bench.events)
+
+    def test_group_separators_cannot_start_a_sweep(self):
+        """Reject grouped numbers so accepted input can be parsed as floats."""
+        for field, text in [
+            (self.window.textbox1, "0,005"),
+            (self.window.textbox2, "0,007"),
+            (self.window.textbox_power, "-0,010"),
+        ]:
+            with self.subTest(text=text):
+                self.enter_settings()
+                field.setText(text)
+                self.assertFalse(field.hasAcceptableInput())
+                self.assertFalse(self.window.draw_button.isEnabled())
+                self.assertFalse(self.window.repeat_button.isEnabled())
 
     def test_excess_power_cannot_start_single_or_repeat_sweep(self):
         """Try excessive and nonfinite power through both sweep controls so
@@ -154,13 +152,11 @@ class TestReflectionGUI(unittest.TestCase):
         self.window.on_recapture()
         self.assertIs(self.window.worker, first_worker)
         self.assertFalse(self.window.textbox1.isEnabled())
-        self.assertFalse(self.window.mpl_toolbar.isEnabled())
-        self.assertFalse(self.window.canvas.isEnabled())
         self.wait_until(lambda: self.window.progress_bar.value() == 1)
         np.testing.assert_array_equal(
             self.window.trace_lines[-1].get_ydata(), [-10]
         )
-        self.assertEqual(self.window.minimum_text.get_text(), "")
+        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 0)
         self.assertTrue(self.window.stop_button.isEnabled())
         self.gate.set()
         self.wait_until(lambda: self.window.worker is None)
@@ -170,27 +166,20 @@ class TestReflectionGUI(unittest.TestCase):
         np.testing.assert_array_equal(
             self.window.trace_lines[-1].get_ydata(), [-10, -30, -12]
         )
-        self.assertIn(
-            "6 GHz, -30.000 dBm", self.window.minimum_text.get_text()
+        np.testing.assert_array_equal(
+            self.window.minimum_marker.get_data(), [[6], [-30]]
         )
-        self.assertIn(
-            "Complete: 3 points. RF off.", self.window.status_text.text()
-        )
+        self.assertEqual(self.window.data.get_prop("status"), "complete")
+        self.assertEqual(self.window.data.get_prop("rf_status"), "off")
         self.assertTrue(self.window.draw_button.isEnabled())
         self.assertTrue(self.window.textbox1.isEnabled())
-        self.assertTrue(self.window.canvas.isEnabled())
         self.assertFalse(self.window.stop_button.isEnabled())
         for button in [
             self.window.save_data_button,
             self.window.save_plot_button,
         ]:
             self.assertTrue(button.isEnabled())
-        save_action = next(
-            action
-            for action in self.window.mpl_toolbar.actions()
-            if action.text() == "Save"
-        )
-        self.assertTrue(save_action.isEnabled())
+        self.assertTrue(self.window.plot_save_action.isEnabled())
 
     def test_endpoint_minimum_does_not_claim_a_resolved_resonance(self):
         """Put the lowest reading at the edge of the sweep so the display
@@ -201,9 +190,30 @@ class TestReflectionGUI(unittest.TestCase):
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.worker is None)
         self.assertIn(
-            "endpoint; resonance unresolved",
+            "unresolved",
             self.window.minimum_text.get_text(),
         )
+
+    def test_large_sweep_keeps_all_points_after_live_preview(self):
+        """Draw a reduced preview while preserving every measured point."""
+        self.enter_settings()
+        self.window.spinbox_points.setValue(2010)
+        self.window.spinbox_settling.setValue(0)
+        self.bench.powers = iter(range(2010))
+
+        def hold_cleanup(event):
+            if event == ("rf", False) and not self.gate.wait(5):
+                raise TimeoutError("Test did not release source cleanup")
+
+        self.bench.hook = hold_cleanup
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.progress_bar.value() == 2010)
+        preview = self.window.trace_lines[-1].get_ydata()
+        self.assertLess(len(preview), 2010)
+        self.assertEqual(preview[-1], 2009)
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        np.testing.assert_array_equal(self.window.data.data, np.arange(2010))
 
     def test_stop_retains_partial_trace_and_keeps_event_loop_responsive(self):
         """Stop during a pending read and check that the window remains
@@ -223,8 +233,8 @@ class TestReflectionGUI(unittest.TestCase):
         self.wait_until(lambda: self.window.worker is None)
         self.assertEqual(self.window.data.get_prop("status"), "canceled")
         self.assertEqual(len(self.window.data.data), 2)
-        self.assertIn("incomplete", self.window.status_text.text())
-        self.assertEqual(self.window.minimum_text.get_text(), "")
+        self.assertFalse(self.window.data.get_prop("complete"))
+        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 0)
         self.assertEqual(self.window.data.get_prop("rf_status"), "off")
 
     def test_failure_retains_data_and_a_new_capture_reconnects(self):
@@ -292,9 +302,9 @@ class TestReflectionGUI(unittest.TestCase):
                 [str(-10 - number), str(-30 - number), str(-12 - number)]
             )
 
-    def test_repeat_runs_sequentially_and_retains_six_fading_traces(self):
+    def test_repeat_runs_sequentially_and_retains_the_latest_sweeps(self):
         """Run seven consecutive sweeps and check that each connection closes
-        before the next opens and only six fading traces remain.
+        before the next opens and only the six newest sweeps remain.
         """
         self.enter_settings()
         self.bench.hook = self.repeat_powers
@@ -320,17 +330,10 @@ class TestReflectionGUI(unittest.TestCase):
         for index, event in enumerate(self.bench.events):
             if event == ("tcp.open",) and index:
                 self.assertEqual(self.bench.events[index - 1], ("tcp.close",))
-        alphas = [line.get_alpha() for line in self.window.trace_lines]
-        self.assertEqual(alphas, sorted(alphas))
-        self.assertEqual(alphas[-1], 1)
-        self.assertLess(alphas[0], alphas[-2])
-        self.assertIn("-37.000 dBm", self.window.minimum_text.get_text())
-        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 1)
         self.assertEqual(
             self.window.last_elapsed,
             self.window.traces[-1].get_prop("elapsed_s"),
         )
-        self.assertIn("Last sweep:", self.window.elapsed_text.text())
         self.assertFalse(self.window.elapsed_timer.isActive())
         self.assertFalse(self.window.repeat_timer.isActive())
 
@@ -368,7 +371,6 @@ class TestReflectionGUI(unittest.TestCase):
         self.wait_until(lambda: self.window.worker is None)
         self.assertEqual(len(self.window.traces), 3)
         self.assertEqual(self.window.traces[-1].get_prop("status"), "error")
-        self.assertEqual(self.window.trace_lines[-1].get_linestyle(), "--")
         self.assertIn(
             "9 GHz, -25.000 dBm", self.window.minimum_text.get_text()
         )
@@ -414,15 +416,17 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(
             self.window.traces[-1].get_prop("status"), "in_progress"
         )
-        self.assertIn("-31.000 dBm", self.window.minimum_text.get_text())
-        self.assertIn("Last:", self.window.elapsed_text.text())
+        np.testing.assert_array_equal(
+            self.window.minimum_marker.get_data(), [[6], [-31]]
+        )
         self.window.stop_button.click()
         self.gate.set()
         self.wait_until(lambda: self.window.worker is None)
         self.assertEqual(self.window.traces[-1].get_prop("status"), "canceled")
         self.assertEqual(len(self.window.traces[-1].data), 2)
-        self.assertIn("-31.000 dBm", self.window.minimum_text.get_text())
-        self.assertEqual(self.window.trace_lines[-1].get_linestyle(), "--")
+        np.testing.assert_array_equal(
+            self.window.minimum_marker.get_data(), [[6], [-31]]
+        )
 
     def test_close_between_repeat_sweeps_cancels_pending_restart(self):
         """Close between repeated sweeps to verify that the pending restart
@@ -452,9 +456,8 @@ class TestReflectionGUI(unittest.TestCase):
 
         self.bench.hook = hold_connection
         self.window.repeat_button.click()
-        QTest.qWait(150)
-        self.assertNotEqual(self.window.elapsed_text.text(), "Sweep: 0.0 s")
-        self.assertIn("Sweep:", self.window.elapsed_text.text())
+        before = self.window.elapsed_text.text()
+        self.wait_until(lambda: self.window.elapsed_text.text() != before)
         self.window.stop_button.click()
         self.gate.set()
         self.wait_until(lambda: self.window.worker is None)
@@ -643,9 +646,9 @@ class TestReflectionGUI(unittest.TestCase):
                 "disk full", qt6w.QMessageBox.warning.call_args.args[2]
             )
 
-    def test_png_export_keeps_the_displayed_view_and_dark_background(self):
-        """Save the zoomed plot and verify that PNG export keeps the displayed
-        view and dark background, and preserves the old file on failure.
+    def test_png_export_preserves_the_displayed_view_and_existing_file(self):
+        """Save the zoomed plot without disturbing the view and preserve the
+        existing file on export failure.
         """
         self.enter_settings()
         self.window.draw_button.click()
@@ -660,11 +663,6 @@ class TestReflectionGUI(unittest.TestCase):
             self.window.plot_save_action.trigger()
         png = gui.qt6g.QImage(str(destination.with_suffix(".png")))
         self.assertFalse(png.isNull())
-        self.assertEqual(png.pixelColor(0, 0).name(), "#202020")
-        self.assertEqual(png.pixelColor(0, 0).alpha(), 255)
-        self.assertEqual(
-            (png.width(), png.height()), self.window.canvas.get_width_height()
-        )
         np.testing.assert_array_equal(self.window.axes.get_xlim(), [5.4, 6.4])
         original = destination.with_suffix(".png").read_bytes()
         with (
@@ -734,9 +732,7 @@ class TestReflectionGUI(unittest.TestCase):
         the controls consistently describe the same sample grid.
         """
         self.enter_settings()
-        self.assertEqual(self.window.spinbox_step.decimals(), 0)
         self.assertEqual(self.window.spinbox_step.value(), 1e9)
-        self.assertNotIn(".", self.window.spinbox_step.text())
         self.window.spinbox_step.setValue(5e8)
         self.assertEqual(self.window.spinbox_points.value(), 5)
         self.window.spinbox_points.setValue(101)

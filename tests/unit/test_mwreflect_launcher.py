@@ -1,5 +1,4 @@
-import builtins
-import importlib.util
+import importlib
 from pathlib import Path
 import sys
 import types
@@ -10,7 +9,9 @@ from unittest import mock
 class TestCommandLauncher(unittest.TestCase):
     def setUp(self):
         self.package = types.ModuleType("Instruments")
-        self.package.__path__ = []
+        self.package.__path__ = [
+            str(Path(__file__).resolve().parents[2] / "Instruments")
+        ]
         self.modules = {"Instruments": self.package}
         for name in [
             "instrument_control_server",
@@ -24,48 +25,38 @@ class TestCommandLauncher(unittest.TestCase):
             module.main = mock.Mock()
             setattr(self.package, name, module)
             self.modules[module.__name__] = module
-        spincore = types.ModuleType("SpinCore_pp")
-        spincore.calc_vdlist = types.SimpleNamespace(
-            print_tempo_vdlist=mock.Mock()
-        )
-        self.modules["SpinCore_pp"] = spincore
+        calc_vdlist = types.ModuleType("SpinCore_pp.calc_vdlist")
+        calc_vdlist.print_tempo_vdlist = mock.Mock()
+        self.modules[calc_vdlist.__name__] = calc_vdlist
         self.xepr = mock.MagicMock()
         self.modules["Instruments.XEPR_eth"].xepr = self.xepr
         patcher = mock.patch.dict(sys.modules, self.modules)
         patcher.start()
         self.addCleanup(patcher.stop)
-        path = Path(__file__).resolve().parents[2] / "Instruments/cmd.py"
-        spec = importlib.util.spec_from_file_location("flinst_cmd_test", path)
-        self.command = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.command)
+        sys.modules.pop("Instruments.cmd", None)
+        self.command = importlib.import_module("Instruments.cmd")
 
-    def test_reflection_does_not_import_legacy_command_dependencies(self):
-        """Start MWreflect with legacy command dependencies unavailable so the
-        standalone launcher can run without them.
+    def test_commands_import_only_the_selected_handler_module(self):
+        """Select two GUI commands in turn to check that each imports only
+        its own module, so independent commands can run on their own.
         """
-        original_import = builtins.__import__
+        for command, module in [
+            ("MWreflect", "Instruments.microwave_reflection_gui"),
+            ("MWtune", "Instruments.microwave_tuning_gui"),
+        ]:
+            with (
+                self.subTest(command=command),
+                mock.patch.object(
+                    importlib, "import_module", wraps=importlib.import_module
+                ) as load,
+                mock.patch.object(sys, "argv", ["FLInst", command]),
+            ):
+                self.command.cmd()
+                load.assert_called_once_with(module)
 
-        def checked_import(name, *args, **kwargs):
-            if name == "SpinCore_pp" or name in [
-                "Instruments.instrument_control_server",
-                "Instruments.just_quit",
-                "Instruments.microwave_tuning_gui",
-                "Instruments.nmr_signal_gui",
-                "Instruments.XEPR_eth",
-            ]:
-                raise AssertionError(f"Unrelated import: {name}")
-            return original_import(name, *args, **kwargs)
-
-        with (
-            mock.patch("builtins.__import__", side_effect=checked_import),
-            mock.patch.object(sys, "argv", ["FLInst", "MWreflect"]),
-        ):
-            self.command.cmd()
-        self.package.microwave_reflection_gui.main.assert_called_once_with()
-
-    def test_legacy_command_names_and_argument_forwarding_are_preserved(self):
-        """Invoke the legacy subcommands and check that the dispatcher still
-        forwards their arguments as before.
+    def test_command_names_and_argument_forwarding_are_preserved(self):
+        """Invoke each subcommand with zero and one argument so the dispatcher
+        preserves what each handler receives.
         """
         for command, handler in [
             ("NMRsignal", self.package.nmr_signal_gui.main),
@@ -74,8 +65,9 @@ class TestCommandLauncher(unittest.TestCase):
             ("quitServer", self.package.just_quit.main),
             (
                 "calcVD",
-                self.modules["SpinCore_pp"].calc_vdlist.print_tempo_vdlist,
+                self.modules["SpinCore_pp.calc_vdlist"].print_tempo_vdlist,
             ),
+            ("MWreflect", self.package.microwave_reflection_gui.main),
         ]:
             with self.subTest(command=command):
                 with mock.patch.object(sys, "argv", ["FLInst", command]):
@@ -87,7 +79,6 @@ class TestCommandLauncher(unittest.TestCase):
                 ):
                     self.command.cmd()
                 handler.assert_called_once_with("arg")
-        self.package.microwave_reflection_gui.main.assert_not_called()
 
     def test_set_field_keeps_its_limits_and_context_managed_connection(self):
         """Verify that the field command retains its bounds and closes its
