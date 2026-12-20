@@ -56,6 +56,7 @@ class TestReflectionGUI(unittest.TestCase):
             "socket.socket", side_effect=AssertionError("Network")
         ):
             self.window = gui.ReflectionWindow(self.bench.source)
+            self.window.set_receivers({})
             self.window.show()
             app.processEvents()
 
@@ -132,6 +133,63 @@ class TestReflectionGUI(unittest.TestCase):
         with mock.patch.object(gui, "PROLOGIX_IP", None):
             self.window.update_controls()
             self.assertFalse(self.window.draw_button.isEnabled())
+        self.assertFalse(self.bench.events)
+
+    def test_startup_selects_only_identified_receivers(self):
+        combo = self.window.measurement_combo
+        self.enter_settings()
+        for meter, scope, selected in [
+            (True, False, "Gigatronics"),
+            (False, True, "Scope"),
+            (True, True, "Gigatronics"),
+            (False, False, None),
+        ]:
+            with (
+                self.subTest(meter=meter, scope=scope),
+                mock.patch.object(gui, "GDS_IP", "scope.invalid"),
+                mock.patch.object(gui, "GDS_PORT", 3002),
+                mock.patch(
+                    "Instruments.mwreflect_connection.meter_identity",
+                    side_effect=None if meter else TimeoutError("No meter"),
+                ) as meter_probe,
+                mock.patch(
+                    "Instruments.gds3504_eth.GDS3504",
+                    side_effect=None if scope else TimeoutError("No scope"),
+                ) as scope_probe,
+            ):
+                check = gui.ReceiverCheck()
+                check.checked.connect(self.window.set_receivers)
+                check.start()
+                self.assertTrue(check.wait(2000))
+                app.processEvents()
+                meter_probe.assert_called_once()
+                scope_probe.assert_called_once()
+                self.assertEqual(combo.currentData(), selected)
+                self.assertEqual(combo.model().item(0).isEnabled(), meter)
+                self.assertEqual(combo.model().item(1).isEnabled(), scope)
+                self.assertEqual(
+                    self.window.draw_button.isEnabled(), meter or scope
+                )
+                self.assertEqual(
+                    self.window.repeat_button.isEnabled(), meter or scope
+                )
+                if selected is None:
+                    self.assertIn(
+                        "No receiver found", self.window.status_text.text()
+                    )
+                    continue
+                self.window.on_calibrate()
+                dialog = self.window.calibration
+                self.assertEqual(
+                    dialog.stage.model().item(0).isEnabled(), meter
+                )
+                self.assertEqual(
+                    dialog.stage.model().item(1).isEnabled(), scope
+                )
+                self.assertEqual(dialog.detector, not meter)
+                dialog.close()
+                dialog.deleteLater()
+                self.window.calibration = None
         self.assertFalse(self.bench.events)
 
     def test_excess_power_cannot_start_single_or_repeat_sweep(self):
@@ -550,6 +608,236 @@ class TestReflectionGUI(unittest.TestCase):
                 self.assertIsNone(dialog.worker)
                 self.assertIn("Cannot start", dialog.status.text())
                 self.assertFalse(self.bench.events)
+
+    def load_live_calibration(self):
+        from Instruments.mwreflect_curve import DetectorCalibration
+
+        dialog = self.open_reference()
+        scope = self.bench.scope_fixture()
+        scope.channel = 1
+        self.enterContext(mock.patch.object(gui, "GDS_IP", "mock"))
+        self.enterContext(mock.patch.object(gui, "GDS_PORT", 1234))
+        path = pathlib.Path(self.directory.name) / "reference.h5"
+        self.bench.powers = iter(["0"] * 9 + ["10"] * 9)
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        with mock.patch.object(self.window, "output_path", return_value=path):
+            dialog.save_button.click()
+        dialog.stage.setCurrentIndex(1)
+        self.bench.powers = iter(["-1"] * 9 + ["-3"] * 9)
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        path = path.with_name("calibration.h5")
+        DetectorCalibration(dialog.records["reference"][0], dialog.raw).save(
+            path, "HP-test"
+        )
+        dialog.close()
+        w = self.window
+        self.enter_settings()
+        w.spinbox_settling.setValue(0)
+        w.scope_channel.setCurrentIndex(1)
+        w.scope_scale.setCurrentIndex(5)
+        w.scope_display.setCurrentIndex(1)
+        self.assertFalse(w.draw_button.isEnabled())
+        with mock.patch.object(
+            qt6w.QFileDialog, "getOpenFileName", return_value=(str(path), "")
+        ):
+            w.load_curve_button.click()
+        self.assertIn("3/3 valid frequencies", w.coverage_text.text())
+        self.assertEqual(w.scope_channel.currentText(), "CH1")
+        self.assertEqual(w.scope_scale.currentData(), 0.01)
+        self.assertFalse(w.scope_scale.isEnabled())
+        self.assertFalse(w.draw_button.isEnabled())
+        w.confirm_detector.click()
+        self.assertTrue(w.draw_button.isEnabled())
+        self.bench.events.clear()
+        return scope, path
+
+    def test_live_calibration_history_gaps_and_export(self):
+        _, path = self.load_live_calibration()
+        w = self.window
+        self.bench.powers = iter(["-3", "-2", "-3", "-1", "-0.1", "-2"])
+        w.draw_button.click()
+        self.wait_until(lambda: w.worker is None)
+        mid = 10 * np.log10(5.5)
+        np.testing.assert_allclose(
+            w.trace_lines[-1].get_ydata(), [10, mid, 10]
+        )
+        self.assertIn(f"6 GHz, {mid:.3f} dBm", w.minimum_text.get_text())
+        w.draw_button.click()
+        self.wait_until(lambda: w.worker is None)
+        np.testing.assert_allclose(
+            w.trace_lines[-1].get_ydata(), [0, np.nan, mid], atol=1e-12
+        )
+        self.assertEqual(w.minimum_text.get_text(), "")
+        self.assertIn("1 outside calibration", w.status_text.text())
+        w.scope_display.setCurrentIndex(0)
+        np.testing.assert_allclose(w.trace_lines[-1].get_ydata(), [1, 0.1, 2])
+        self.assertTrue(w.scope_scale.isEnabled())
+        self.bench.powers = iter(["-3"] * 3)
+        w.draw_button.click()
+        self.wait_until(lambda: w.worker is None)
+        w.scope_display.setCurrentIndex(1)
+        self.assertFalse(w.confirm_detector.isChecked())
+        self.assertEqual(
+            sum(bool(len(l.get_xdata())) for l in w.trace_lines), 2
+        )
+        path.unlink()
+        output = path.with_name("sweeps.h5")
+        with mock.patch.object(w, "output_path", return_value=output):
+            w.save_file("data")
+        saved = nddata_hdf5(
+            "sweeps.h5/sweep_002", directory=self.directory.name
+        )
+        np.testing.assert_allclose(saved.data, [-1, -0.1, -2])
+        self.assertEqual(saved.get_units(), "mV")
+        from Instruments.mwreflect_curve import DetectorCalibration
+
+        def read(node):
+            return nddata_hdf5(
+                f"sweeps.h5/{node}", directory=self.directory.name
+            )
+
+        mask = read("power_valid/sweep_002")
+        power = read("calibrated_power/sweep_002")
+        np.testing.assert_equal(mask.data, [True, False, True])
+        np.testing.assert_equal(
+            power.getaxis("frequency"), saved.getaxis("frequency")
+        )
+        self.assertEqual(power.get_units(), "dBm")
+        key = saved.get_prop("acq_params")["calibration_sha256"]
+        with h5py.File(output, "r") as file:
+            self.assertEqual(list(file["calibrations"]), [key])
+            self.assertEqual(
+                list(file["calibrated_power"]), ["sweep_001", "sweep_002"]
+            )
+        stored = DetectorCalibration(
+            read(f"calibrations/{key}/reference_readings"),
+            read(f"calibrations/{key}/detector_readings"),
+        )
+        self.assertEqual(
+            read(f"calibrations/{key}/coverage").get_prop("detector_id"),
+            "HP-test",
+        )
+        np.testing.assert_allclose(
+            power.data,
+            stored.power_dBm(saved.getaxis("frequency"), saved.data),
+        )
+        np.testing.assert_allclose(power.data, [0, np.nan, mid], atol=1e-12)
+        self.assertEqual(
+            saved.get_prop("acq_params")["detector_id"], "HP-test"
+        )
+        self.assertEqual(
+            saved.get_prop("acq_params")["calibration_sha256"],
+            w.curve.file_sha256,
+        )
+        w.rf_path_combo.setCurrentIndex(3)
+        w.confirm_detector.setChecked(True)
+        self.bench.powers = iter(["-2"] * 3)
+        w.draw_button.click()
+        self.wait_until(lambda: w.worker is None)
+        self.assertEqual(w.axes.get_ylabel(), "Source power / dBm")
+        self.assertEqual(w.minimum_text.get_text(), "")
+
+    def test_changing_calibrations_keeps_sweeps_paired_with_original_curve(
+        self,
+    ):
+        from Instruments.mwreflect_curve import DetectorCalibration
+
+        _, path = self.load_live_calibration()
+        w = self.window
+        self.bench.powers = iter(["-2"] * 6)
+        w.draw_button.click()
+        self.wait_until(lambda: w.worker is None)
+        old_key = w.curve.file_sha256
+        # Replacing a file at the same path must preserve earlier exports.
+        DetectorCalibration.load(path).save(path, "Second detector")
+        with mock.patch.object(
+            qt6w.QFileDialog, "getOpenFileName", return_value=(str(path), "")
+        ):
+            w.load_curve_button.click()
+        self.assertNotEqual(w.curve.file_sha256, old_key)
+        self.assertFalse(w.draw_button.isEnabled())
+        self.assertFalse(any(len(line.get_xdata()) for line in w.trace_lines))
+        w.confirm_detector.click()
+        w.draw_button.click()
+        self.wait_until(lambda: w.worker is None)
+        with mock.patch.object(
+            w, "output_path", return_value=path.with_name("both.h5")
+        ):
+            w.save_file("data")
+        for key, label in [
+            (old_key, "HP-test"),
+            (w.curve.file_sha256, "Second detector"),
+        ]:
+            node = nddata_hdf5(
+                f"both.h5/calibrations/{key}/coverage",
+                directory=self.directory.name,
+            )
+            self.assertEqual(node.get_prop("detector_id"), label)
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getOpenFileName",
+            return_value=(str(path.with_name("reference.h5")), ""),
+        ):
+            w.load_curve_button.click()
+        self.assertFalse(w.draw_button.isEnabled())
+        self.assertFalse(w.confirm_detector.isChecked())
+
+    def test_live_calibration_configuration_errors_precede_rf(self):
+        scope, _ = self.load_live_calibration()
+        w = self.window
+        for error in ("identity", "channel", "readback"):
+            with self.subTest(error=error):
+                scope.identification = (
+                    "GW,GDS-3504,OTHER,1.20"
+                    if error == "identity"
+                    else "GW,GDS-3504,MOCK,1.20"
+                )
+                scope.channel = 2 if error == "channel" else 1
+                if error == "readback":
+                    scope.configure.side_effect = ValueError(
+                        "Scope scale readback mismatch"
+                    )
+                w.repeat_button.click()
+                self.wait_until(lambda: w.worker is None)
+                self.assertFalse(w.repeating)
+                self.assertTrue(w.acquisition_error)
+                self.assertNotIn(("rf", True), self.bench.events)
+                self.assertEqual(w.data.get_prop("rf_status"), "off")
+        w.scope_scale.setCurrentIndex(0)
+        w.on_recapture()
+        self.assertIsNone(w.worker)
+        self.assertIn("Scope settings differ", w.status_text.text())
+
+    def test_live_calibration_repeat_stops_with_partial_signed_data(self):
+        self.load_live_calibration()
+        w = self.window
+        self.bench.powers = iter(["-2"] * 6)
+        started = threading.Event()
+
+        def hold_second_sweep(event):
+            if (
+                event == ("capture", 5e9)
+                and self.bench.events.count(event) == 2
+            ):
+                started.set()
+                self.gate.wait(3)
+
+        self.bench.hook = hold_second_sweep
+        w.repeat_button.click()
+        self.wait_until(started.is_set)
+        self.assertFalse(w.load_curve_button.isEnabled())
+        w.stop_button.click()
+        self.gate.set()
+        self.wait_until(lambda: w.worker is None)
+        self.assertEqual([len(t.data) for t in w.traces], [3, 1])
+        self.assertEqual(w.data.get_prop("status"), "canceled")
+        np.testing.assert_allclose(w.data.data, [-2])
+        np.testing.assert_allclose(
+            w.data.get_prop("power_dBm"), [10 * np.log10(5.5)]
+        )
+        self.assertEqual(w.data.get_prop("rf_status"), "off")
 
     def test_scope_plot_and_hdf5_preserve_the_measured_sign(self):
         self.bench.scope_fixture()
@@ -1286,6 +1574,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertFalse(self.bench.events)
 
     def test_main_owns_source_context_and_propagates_cleanup_failure(self):
+        self.enterContext(mock.patch.object(gui.ReceiverCheck, "start"))
         for fail in [False, True]:
             with self.subTest(fail=fail):
                 events = []
@@ -1318,6 +1607,7 @@ class TestReflectionGUI(unittest.TestCase):
                     source.__exit__.assert_called_once()
 
     def test_main_waits_for_active_worker_before_context_cleanup(self):
+        self.enterContext(mock.patch.object(gui.ReceiverCheck, "start"))
         for fail in [False, True]:
             with self.subTest(fail=fail):
                 events = []
@@ -1397,8 +1687,8 @@ class TestReflectionConfiguration(unittest.TestCase):
                         pathlib.Path("active.ini").write_text(
                             f"[network_params]\n{key} = invalid\n"
                         )
-                        with self.assertRaises(ValueError):
-                            spec.loader.exec_module(module)
+                        spec.loader.exec_module(module)
+                        self.assertIsNone(module.GIGATRONICS_ADDRESS)
 
 
 if __name__ == "__main__":

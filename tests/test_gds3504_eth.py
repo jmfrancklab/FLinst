@@ -81,7 +81,7 @@ class TestGDS3504(unittest.TestCase):
                 (":CHAN2:IMP", "1000000.0"),
                 (":CHAN2:COUP", "DC"),
                 (":CHAN2:PROB:RAT", "1"),
-                (":CHAN2:BWL", "20000000"),
+                (":CHAN2:BWL", "2.000E+07"),
                 (":ACQ:MOD", "SAMP"),
                 (":ACQ:INTER", "SINC"),
             ]:

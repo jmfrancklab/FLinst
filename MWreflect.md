@@ -8,7 +8,12 @@ measure phase or calibrated S11, normalize traces, or fit Q.
 
 ## Measurement setup
 
-Open **Settings** and select a measurement device and an RF path:
+At startup MWreflect identifies each configured receiver while the source
+is idle. It selects the connected receiver and grays out unavailable ones.
+With both connected, it selects Gigatronics first. With neither connected,
+acquisition stays disabled. Reopen MWreflect after connecting a receiver.
+
+Open **Settings** to select a measurement device and an RF path:
 
 | RF path | Rated band | Allowed sweep |
 | --- | --- | --- |
@@ -31,8 +36,17 @@ channel with a BNC cable. Choose the detector polarity from the physical
 unit (standard negative or positive Option 003). Select a fixed vertical
 scale, offset and observation time. **Re-Capture** and **Repeat** verify the
 scope configuration before enabling RF, wait for settling at each frequency,
-then average a fresh waveform. Clipping, invalid records or communication
+then average the centered observation window of a fresh waveform. Clipping, invalid records or communication
 errors end the sweep and retain completed points.
+
+If a waveform clips, open **Settings → Oscilloscope** and increase
+**Voltage scale** (for example, from 2 to 5 mV/div), or adjust **Vertical
+offset** to center the trace. In calibrated mode, use a lower source power
+within calibration coverage or repeat calibration at a larger V/div.
+A settings mismatch reports the requested and measured timebase, voltage
+scale, or offset. Check the indicated setting and let MWreflect configure
+the scope on retry. Extra acquisition memory outside the requested time
+window is normal.
 
 The plot uses polarity-corrected mV. HDF5 stores the signed mean voltage
 in mV and the selected polarity with each trace. Source power is limited to
@@ -40,7 +54,7 @@ in mV and the selected polarity with each trace. Source power is limited to
 
 ### HP 423A calibration measurements
 
-Under **GDS-3504 + HP 423A**, open **Calibrate Detector…** and choose
+In **Settings**, open **Calibrate Detector…** and choose
 **Gigatronics reference** under **Calibration stage**. With RF off,
 connect the source directly to the prepared 80401A at the cable endpoint
 where the detector will be substituted. This stage uses the Prologix and
@@ -107,6 +121,26 @@ interpolates their mW values in frequency and converts the result to dBm.
 A query outside either voltage interval, across a rejected curve, or
 outside the frequency grid returns NaN.
 
+### Display calibrated power during a scope sweep
+
+In **Settings**, select **GDS-3504 + HP 423A** and set **Display** to
+**Calibrated power**. Choose **Load Calibration…** and open the versioned
+HDF5 file saved from **Review Curves…**. Check the physical detector ID
+against the displayed ID and select **Connected detector**. The panel shows
+the calibration's frequency coverage and the overall range of corrected mV.
+Individual frequency curves can have narrower voltage limits.
+
+**Re-Capture** and **Repeat** use the saved channel, scale, offset, timing,
+and polarity. MWreflect checks the connected scope identity and verifies
+the scope settings before enabling RF. A voltage outside calibration
+coverage leaves a gap in the dBm plot. The sweep continues and reports the
+number of affected points. A reflection minimum requires a complete sweep
+with valid power at every point. Direct measurements omit the marker.
+
+**Raw voltage** displays polarity-corrected mV for retained scope traces.
+**Calibrated power** displays dBm only for traces acquired with the selected
+calibration and RF path.
+
 ## Installation without SpinCore
 
 Use Python 3.11 or later in an activated virtual environment. From this
@@ -147,7 +181,8 @@ Acquisition still requires the installed package and the `mwreflect`
 dependencies. As in MWtune, `main()` opens the USB source in a `with`
 block and passes it to the window. Startup identifies the source and
 confirms RF off; frequency and power are only set for an explicit sweep.
-A connected source is now required to launch. The meter connects on capture.
+A connected source is required to launch. Startup checks receiver identities
+and closes the connections. A sweep reopens the selected receiver.
 
 ## Connections and USB access
 
@@ -167,8 +202,7 @@ setting is needed; any old `source_serial` entry is ignored.
 The GPIB address must be 0–30.
 The GUI displays these values but cannot edit them. Settings are read at
 startup; restart after editing, with no reinstall needed.
-A missing file or missing IP/address leaves
-acquisition disabled; malformed integer settings cause a startup error.
+A missing or invalid connection setting disables its receiver.
 Reading this file does not import SpinCore or connect to instruments.
 
 For the supplied configuration, launch from the repository's examples:
@@ -327,6 +361,14 @@ The automatically selected source serial is stored in
 `source_identification`. The sensor model is a
 configured value, not a queried sensor identification.
 
+A calibrated scope sweep also has `calibrated_power/sweep_NNN` (dBm) and
+`power_valid/sweep_NNN` (a Boolean mask) on the same frequency grid as the
+signed voltage in `sweep_NNN`. Uncovered power values are NaN. Each sweep
+records the confirmed detector ID and the calibration file's SHA-256 digest
+in `acq_params`. Under `calibrations/<digest>`, the file includes the
+paired measurements, derived curves, and coverage needed to reproduce the
+conversion. Sweeps using the same calibration share one copy.
+
 Example readback:
 
 ```python
@@ -421,6 +463,48 @@ a matched load and a known resonator, and increase settling time to check
 that the measured dip position is stable. Exercise Stop, repeat, reconnect,
 and close during acquisition, and inspect exported HDF5/PNG files. These
 remaining RF measurement acceptance steps are pending on all three platforms.
+
+### GDS-3504 terminated CH1 check on macOS, 2026-12-18
+
+The scope identified as `GW,GDS-3504,EM193198,V1.20` at
+`192.168.0.195:3002`. CH1 had an external 50 Ω BNC terminator. The driver
+verified 1 MΩ, DC coupling, 1×, 20 MHz bandwidth, 10 mV/div, zero offset,
+and 1 ms/div. The bandwidth command needed NR3 notation (`2.000E+07`).
+Each fresh, unclipped record contained 25,000 samples spaced 0.5 µs apart.
+The scope average was queried on CH1 after stopping each acquisition.
+
+| Capture | Downloaded mean (mV) | Scope average (mV) | Sample noise, SD (mV) |
+| --- | ---: | ---: | ---: |
+| 1 | +0.800352 | +0.800 | 0.01475 |
+| 2 | +0.799680 | +0.799 | 0.01716 |
+| 3 | +0.797792 | +0.797 | 0.03111 |
+
+Known-voltage scale, sign, and nonzero-offset checks remain pending.
+
+The installed `FLInst MWreflect` launcher also passed a macOS offscreen
+startup check with the USB source and scope connected and the Gigatronics
+disconnected. The GUI selected the scope and disabled the meter. The
+calibration dialog selected the detector stage and kept acquisition disabled
+without a saved reference. The USB source reported RF off at startup and
+shutdown. The check issued no frequency or power settings and took no data.
+
+### Direct HP 423A check on macOS, 2026-12-18
+
+The SSG-5N9G-RC drove the HP 423A directly. Its BNC output went to CH1
+at 1 MΩ with the external terminator removed. The source read back 7 GHz
+and −50 dBm before RF was enabled. At 2 mV/div and 1 ms/div, each state
+yielded three unclipped 25,000-sample records:
+
+| RF state | Mean signed CH1 voltage (mV) |
+| --- | ---: |
+| Off before | +3.51753 |
+| On | +3.73420 |
+| Off after | +3.59401 |
+
+The on interval, including switching, lasted 1.42 s. RF-off readback and
+source cleanup succeeded. The on mean exceeded the average of the two off
+means by 178 µV. The off means differed by 76 µV. This single cycle leaves
+repeatability, detector polarity, and delivered RF power unverified.
 
 [psp]: https://jmfrancklab.github.io/pyspecdata/
 [udev]: https://github.com/libusb/hidapi/blob/master/udev/69-hid.rules

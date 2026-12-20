@@ -5,6 +5,7 @@ under a public-domain license.
 """
 
 import sys
+import numpy as np
 import configparser
 from math import isfinite
 from pathlib import Path
@@ -28,16 +29,54 @@ config.read("active.ini")
 PROLOGIX_IP = (
     config.get("network_params", "prologix_ip", fallback="").strip() or None
 )
-PROLOGIX_PORT = config.getint("network_params", "prologix_port", fallback=1234)
+try:
+    PROLOGIX_PORT = config.getint(
+        "network_params", "prologix_port", fallback=1234
+    )
+    GIGATRONICS_ADDRESS = config.getint(
+        "network_params", "gigatronics_address", fallback=None
+    )
+except ValueError:
+    PROLOGIX_PORT = GIGATRONICS_ADDRESS = None
 GDS_IP = config.get("network_params", "gds_ip", fallback="").strip()
 try:
     GDS_PORT = config.getint("network_params", "gds_port", fallback=0)
 except ValueError:
     GDS_PORT = 0  # An invalid scope port only disables scope acquisition.
-GIGATRONICS_ADDRESS = config.getint(
-    "network_params", "gigatronics_address", fallback=None
-)
 # }}}
+
+
+class ReceiverCheck(qt6c.QThread):
+    """Identify the receivers independently before enabling acquisition."""
+
+    checked = qt6c.Signal(dict)
+
+    def run(self):
+        errors = {}
+        try:
+            from Instruments.mwreflect_connection import meter_identity
+
+            if (
+                not PROLOGIX_IP
+                or not PROLOGIX_PORT
+                or not 1 <= PROLOGIX_PORT <= 65535
+                or GIGATRONICS_ADDRESS is None
+                or not 0 <= GIGATRONICS_ADDRESS <= 30
+            ):
+                raise ValueError("Configure the Gigatronics in active.ini.")
+            meter_identity(PROLOGIX_IP, PROLOGIX_PORT, GIGATRONICS_ADDRESS)
+        except Exception as error:
+            errors["Gigatronics"] = str(error)
+        try:
+            from Instruments.gds3504_eth import GDS3504
+
+            if not GDS_IP or not 1 <= GDS_PORT <= 65535:
+                raise ValueError("Configure the scope in active.ini.")
+            with GDS3504(GDS_IP, GDS_PORT):
+                pass  # Opening the socket verifies the scope identity.
+        except Exception as error:
+            errors["Scope"] = str(error)
+        self.checked.emit(errors)
 
 
 class SamplingSpinBox(qt6w.QDoubleSpinBox):
@@ -59,6 +98,8 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.setGeometry(20, 20, 1500, 800)
         self.worker = None
         self.calibration = None
+        self.curve = None
+        self.retained_curves = {}
         self.data = None
         self.traces = []
         self.repeating = False
@@ -101,7 +142,22 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.settings_button.setFocus()
 
     @property
+    def calibrated(self):
+        return (
+            self.measurement_combo.currentData() == "Scope"
+            and self.scope_display.currentIndex() == 1
+        )
+
+    @property
     def settings_error(self):
+        if self.measurement_combo.currentIndex() < 0:
+            combo = self.measurement_combo
+            details = [
+                f"{combo.itemData(i)}: {combo.model().item(i).toolTip()}"
+                for i in range(combo.count())
+                if combo.model().item(i).toolTip()
+            ]
+            return " ".join([combo.placeholderText(), *details])
         if self.rf_path_combo.currentData() is None:
             return "Select a circulator or direct source measurement."
         if not self.textbox_power.hasAcceptableInput():
@@ -124,23 +180,65 @@ class ReflectionWindow(qt6w.QMainWindow):
         if self.measurement_combo.currentData() == "Scope":
             if not GDS_IP or not 1 <= GDS_PORT <= 65535:
                 return "Set gds_ip and gds_port in active.ini."
+            if self.calibrated:
+                if self.curve is None:
+                    return "Load a saved HP 423A calibration."
+                if not self.confirm_detector.isChecked():
+                    return "Confirm the connected detector ID in Settings."
         elif not PROLOGIX_IP or GIGATRONICS_ADDRESS is None:
             return "Set Prologix IP and GPIB address in active.ini."
         return ""
 
+    def set_receivers(self, errors):
+        combo = self.measurement_combo
+        combo.setPlaceholderText(
+            "No receiver found. Check the cable and Socket Server, then "
+            "reopen MWreflect from the folder containing active.ini "
+            f"(currently {Path.cwd()})."
+        )
+        first = -1
+        for i in range(combo.count()):
+            name = combo.itemData(i)
+            item = combo.model().item(i)
+            item.setEnabled(name not in errors)
+            item.setToolTip(errors.get(name, ""))
+            if item.isEnabled() and first < 0:
+                first = i
+        with qt6c.QSignalBlocker(combo):
+            combo.setCurrentIndex(first)
+        self.on_setup_change()
+
     def on_setup_change(self):
         scope = self.measurement_combo.currentData() == "Scope"
         self.scope_box.setVisible(scope)
-        maximum = POWER_LIMITS[self.measurement_combo.currentData()]
-        self.textbox_power.validator().setTop(maximum)
-        self.textbox_power.setToolTip(
-            f"Allowed: -50 to +{maximum} dBm. "
-            "Rounded to the nearest 0.1 dBm. Choose a suitable bench power."
-        )
+        calibrated = self.calibrated
+        for control in (self.load_curve_button, self.coverage_text):
+            control.setVisible(calibrated)
+        self.confirm_detector.setVisible(calibrated and self.curve is not None)
+        if not calibrated:
+            self.confirm_detector.setChecked(False)
+        for field in (*self.scope_choices.values(), self.scope_offset):
+            field.setEnabled(not calibrated)
+        if calibrated and self.curve is not None:
+            params = self.curve.raw[1].get_prop("acq_params")
+            for key, field in self.scope_choices.items():
+                field.setCurrentIndex(field.findData(float(params[key])))
+            self.scope_offset.setValue(params["offset_V"])
+        measurement = self.measurement_combo.currentData()
+        self.calibration_button.setVisible(measurement is not None)
+        if measurement is not None:
+            maximum = POWER_LIMITS[measurement]
+            self.textbox_power.validator().setTop(maximum)
+            self.textbox_power.setToolTip(
+                f"Allowed: -50 to +{maximum} dBm. Rounded to the nearest "
+                "0.1 dBm. Choose a suitable bench power."
+            )
         rf_path = self.rf_path_combo.currentData()
         self.setup_summary.setText(
             f"{self.measurement_combo.currentText()}  ·  "
             f"{rf_path or 'Select an RF path in Settings'}"
+            if measurement
+            else self.measurement_combo.placeholderText()
         )
         if rf_path is None:
             self.band_label.setText("Select an RF path before acquisition.")
@@ -151,6 +249,12 @@ class ReflectionWindow(qt6w.QMainWindow):
                 f"{label} band: {lower / 1e9:g}–{upper / 1e9:g} GHz; "
                 f"allowed sweep: {max(5, lower / 1e9):g}–"
                 f"{min(9, upper / 1e9):g} GHz."
+            )
+        if calibrated:
+            self.setup_summary.setText(
+                self.setup_summary.text()
+                + "  ·  Calibrated dBm"
+                + (f" ({self.curve.detector_id})" if self.curve else "")
             )
         self.regen_plots()
         self.on_textchange()
@@ -241,6 +345,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.spinbox_step,
             self.spinbox_settling,
             self.scope_box,
+            self.calibration_button,
             self.mpl_toolbar,
             self.canvas,
             self.measurement_combo,
@@ -251,9 +356,14 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.step_unit.setEnabled(valid_range and not busy)
 
     def on_reset_screen(self):
-        if self.worker is not None or self.repeating:
+        if (
+            self.worker is not None
+            or self.repeating
+            or self.measurement_combo.currentIndex() < 0
+        ):
             return
         self.traces.clear()
+        self.retained_curves.clear()
         self.data = None
         self.last_elapsed = None
         self.progress_bar.setValue(0)
@@ -312,8 +422,27 @@ class ReflectionWindow(qt6w.QMainWindow):
                 temporary = Path(directory) / destination.name
                 if kind == "data":
                     for index, data in enumerate(self.traces, start=1):
-                        data.C.name(f"sweep_{index:03d}").hdf5_write(
-                            temporary.name, directory=directory
+                        node = data.C.name(f"sweep_{index:03d}")
+                        power = node.get_prop("power_dBm")
+                        if power is not None:
+                            node.unset_prop("power_dBm")
+                        node.hdf5_write(temporary.name, directory=directory)
+                        if power is not None:
+                            node.data = power
+                            node.set_units("dBm").hdf5_write(
+                                temporary.name + "/calibrated_power",
+                                directory=directory,
+                            )
+                            node.data = np.isfinite(power)
+                            node.set_units("1").hdf5_write(
+                                temporary.name + "/power_valid",
+                                directory=directory,
+                            )
+                    for key, curve in self.retained_curves.items():
+                        curve.hdf5_write(
+                            f"{temporary.name}/calibrations/{key}",
+                            directory,
+                            curve.detector_id,
                         )
                 else:
                     self.fig.savefig(
@@ -339,7 +468,52 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.calibration = CalibrationDialog(
                 self, PROLOGIX_IP, PROLOGIX_PORT, GIGATRONICS_ADDRESS
             )
+        self.confirm_detector.setChecked(False)
         self.calibration.show()
+
+    def load_curve(self):
+        from Instruments.mwreflect_curve import DetectorCalibration
+
+        filename, _ = qt6w.QFileDialog.getOpenFileName(
+            self, "Load Detector Calibration", "", "HDF5 (*.h5 *.hdf5)"
+        )
+        if not filename:
+            return
+        self.confirm_detector.setChecked(False)
+        try:
+            curve = DetectorCalibration.load(filename)
+            params = curve.raw[1].get_prop("acq_params")
+            offset = params["offset_V"]
+            if (
+                any(
+                    field.findData(float(params[key])) < 0
+                    for key, field in self.scope_choices.items()
+                )
+                or not self.scope_offset.minimum()
+                <= offset
+                <= self.scope_offset.maximum()
+                or round(offset, self.scope_offset.decimals()) != offset
+            ):
+                raise ValueError("The saved scope settings cannot be applied.")
+        except Exception as error:
+            qt6w.QMessageBox.warning(
+                self, "Calibration load failed", str(error)
+            )
+            return
+        self.curve = curve
+        self.confirm_detector.setText(
+            f"Connected detector: {curve.detector_id}"
+        )
+        covered = np.isfinite(curve.coverage.data[:, 0])
+        freq = curve.coverage.getaxis("frequency")[covered] / 1e9
+        bounds = curve.coverage.data[covered]
+        self.coverage_text.setText(
+            f"{Path(filename).name} · CH{params['channel']}\n"
+            f"{sum(covered)}/{len(covered)} valid frequencies, "
+            f"{freq[0]:g}–{freq[-1]:g} GHz. Voltage limits across curves: "
+            f"{bounds[:, 0].min():g}–{bounds[:, 1].max():g} mV."
+        )
+        self.on_setup_change()
 
     @property
     def scope_settings(self):
@@ -386,6 +560,12 @@ class ReflectionWindow(qt6w.QMainWindow):
                 prologix_port=PROLOGIX_PORT,
                 gpib_address=GIGATRONICS_ADDRESS,
                 **self.scope_settings,
+                curve=self.curve if self.calibrated else None,
+                detector_id=(
+                    self.curve.detector_id
+                    if self.calibrated and self.confirm_detector.isChecked()
+                    else None
+                ),
                 points=int(self.spinbox_points.value()),
                 settling_ms=self.spinbox_settling.value(),
                 parent=self,
@@ -432,9 +612,11 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.set_trace(data)
         self.progress_bar.setValue(len(data.data))
         if not self.worker.cancel.is_set():
-            self.status_text.setText(
-                f"Acquiring: {len(data.data)} / {requested} points"
-            )
+            message = f"Acquiring: {len(data.data)} / {requested} points"
+            if self.calibrated:
+                invalid = np.isnan(data.get_prop("power_dBm")).sum()
+                message += f" · {invalid} outside calibration"
+            self.status_text.setText(message)
 
     @qt6c.Slot(object)
     def set_trace(self, data):
@@ -445,6 +627,16 @@ class ReflectionWindow(qt6w.QMainWindow):
             else:
                 self.traces.append(data)
                 self.traces = self.traces[-6:]
+                if self.worker is not None and self.worker.curve is not None:
+                    curve = self.worker.curve
+                    self.retained_curves[curve.file_sha256] = curve
+                keys = {
+                    t.get_prop("acq_params").get("calibration_sha256")
+                    for t in self.traces
+                }
+                self.retained_curves = {
+                    k: v for k, v in self.retained_curves.items() if k in keys
+                }
         self.data = data
         self.regen_plots()
 
@@ -500,6 +692,14 @@ class ReflectionWindow(qt6w.QMainWindow):
                 if self.data.get_prop("rf_status") == "off":
                     message += " RF off."
             self.status_text.setText(message)
+        if (
+            self.data is not None
+            and self.data.get_prop("invalid_points") is not None
+        ):
+            invalid = self.data.get_prop("invalid_points")
+            self.status_text.setText(
+                self.status_text.text() + f" {invalid} outside calibration."
+            )
         self.update_controls()
         if self.closing:
             self.close()
@@ -531,9 +731,17 @@ class ReflectionWindow(qt6w.QMainWindow):
             for data in self.traces
             if data.get_prop("acq_params")["rf_path"] == rf_path
             and data.get_prop("acq_params")["measurement"] == measurement
+            and (
+                not self.calibrated
+                or (
+                    self.curve is not None
+                    and data.get_prop("acq_params").get("calibration_sha256")
+                    == self.curve.file_sha256
+                )
+            )
         ]
         label = "Reflected power / dBm"
-        if measurement == "Scope":
+        if measurement == "Scope" and not self.calibrated:
             label = "Detector voltage (polarity corrected) / mV"
         elif rf_path == "Direct":
             label = "Source power / dBm"
@@ -555,12 +763,17 @@ class ReflectionWindow(qt6w.QMainWindow):
             for index, data in enumerate(traces):
                 line = self.trace_lines[index - len(traces)]
                 values = data.data
-                if measurement == "Scope":
+                if self.calibrated:
+                    values = data.get_prop("power_dBm")
+                elif measurement == "Scope":
                     values = (
                         values
                         * data.get_prop("acq_params")["detector_polarity"]
                     )
                 line.set_data(data.getaxis("frequency") / 1e9, values)
+                line.set_marker(
+                    "." if self.calibrated and np.isnan(values).any() else ""
+                )
                 line.set_alpha(
                     1
                     if index == len(traces) - 1
@@ -582,12 +795,15 @@ class ReflectionWindow(qt6w.QMainWindow):
                     continue
                 frequency = data.getaxis("frequency") / 1e9
                 values = line.get_ydata()
+                if self.calibrated and not np.isfinite(values).all():
+                    break
                 index = values.argmin()
                 power = values[index]
                 self.minimum_marker.set_data([frequency[index]], [power])
+                units = "dBm" if self.calibrated else data.get_units()
                 label = (
                     f"Latest complete minimum: {frequency[index]:.9g} GHz, "
-                    f"{power:.3f} {data.get_units()}"
+                    f"{power:.3f} {units}"
                 )
                 if index in [0, len(frequency) - 1]:
                     label += " (endpoint; resonance unresolved)"
@@ -648,6 +864,17 @@ class ReflectionWindow(qt6w.QMainWindow):
             "Gigatronics 8541C/80401A", "Gigatronics"
         )
         self.measurement_combo.addItem("GDS-3504 + HP 423A", "Scope")
+        self.measurement_combo.setPlaceholderText(
+            "Checking measurement devices…"
+        )
+        palette = self.measurement_combo.palette()
+        palette.setColor(
+            qt6g.QPalette.Disabled, qt6g.QPalette.Text, qt6g.QColor("#888888")
+        )
+        self.measurement_combo.setPalette(palette)
+        self.measurement_combo.setCurrentIndex(-1)
+        for i in range(self.measurement_combo.count()):
+            self.measurement_combo.model().item(i).setEnabled(False)
         self.rf_path_combo = qt6w.QComboBox()
         self.rf_path_combo.addItem("Select RF path…", None)
         for name, (lower, upper) in RF_PATHS.items():
@@ -674,7 +901,8 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.scope_box = qt6w.QGroupBox("Oscilloscope")
         scope_form = qt6w.QFormLayout(self.scope_box)
         self.scope_channel = qt6w.QComboBox()
-        self.scope_channel.addItems([f"CH{n}" for n in range(1, 5)])
+        for n in range(1, 5):
+            self.scope_channel.addItem(f"CH{n}", n)
         self.scope_scale = qt6w.QComboBox()
         for value in [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5]:
             self.scope_scale.addItem(f"{value:g} V/div", value)
@@ -690,6 +918,29 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.scope_polarity = qt6w.QComboBox()
         self.scope_polarity.addItem("Negative", -1)
         self.scope_polarity.addItem("Positive (Option 003)", 1)
+        self.scope_choices = {
+            "channel": self.scope_channel,
+            "volts_per_div": self.scope_scale,
+            "observation_ms": self.scope_observation,
+            "detector_polarity": self.scope_polarity,
+        }
+        self.scope_display = qt6w.QComboBox()
+        self.scope_display.addItems(["Raw voltage", "Calibrated power"])
+        self.scope_display.currentIndexChanged.connect(self.on_setup_change)
+        scope_form.addRow("Display", self.scope_display)
+        self.load_curve_button = qt6w.QPushButton("Load Calibration…")
+        self.load_curve_button.clicked.connect(self.load_curve)
+        self.coverage_text = qt6w.QLabel("No calibration loaded.")
+        self.coverage_text.setTextFormat(qt6c.Qt.PlainText)
+        self.coverage_text.setWordWrap(True)
+        self.confirm_detector = qt6w.QCheckBox()
+        self.confirm_detector.toggled.connect(self.on_textchange)
+        for field in (
+            self.load_curve_button,
+            self.coverage_text,
+            self.confirm_detector,
+        ):
+            scope_form.addRow(field)
         self.calibration_button = qt6w.QPushButton("Calibrate Detector…")
         self.calibration_button.clicked.connect(self.on_calibrate)
         for label, control in [
@@ -700,7 +951,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             ("Detector polarity", self.scope_polarity),
         ]:
             scope_form.addRow(label, control)
-        scope_form.addRow(self.calibration_button)
+        setup_layout.addWidget(self.calibration_button)
         scope_settings = qt6w.QLabel(
             "1 MΩ · DC coupling · 1× · inversion off · 20 MHz bandwidth · "
             "normal acquisition."
@@ -898,6 +1149,9 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.step_unit,
             self.spinbox_settling,
             self.grid_cb,
+            self.scope_display,
+            self.load_curve_button,
+            self.confirm_detector,
             self.scope_channel,
             self.scope_scale,
             self.scope_offset,
@@ -945,10 +1199,14 @@ def main():
 
     with MiniCircuitsSSG() as source:
         tunwin = ReflectionWindow(source)
+        check = ReceiverCheck()
+        check.checked.connect(tunwin.set_receivers)
         tunwin.show()
+        check.start()
         try:
             app.exec()
         finally:
+            check.wait()
             # Never release USB while a worker still uses it.
             for window in (tunwin, tunwin.calibration):
                 if window is not None and window.worker is not None:

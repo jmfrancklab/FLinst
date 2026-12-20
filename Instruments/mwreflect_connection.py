@@ -3,6 +3,27 @@
 import traceback
 
 
+def meter_identity(ip, port, address):
+    from Instruments.gpib_eth import prologix_connection, gpib_eth
+
+    # {{{ Query identity only. The Gigatronics constructor also selects
+    #     free-running measurements and dBm, so use its transport here.
+    #     Existing Prologix setup includes interface clear (++ifc).
+    with prologix_connection(ip, port, timeout=5) as controller:
+        with gpib_eth(controller, address) as meter:
+            meter.write("*IDN?")
+            identity = meter.readline(complete=True)
+            fields = [x.strip().upper() for x in identity.split(",")]
+            if (
+                len(fields) != 4
+                or fields[0] not in ["GIGA-TRONICS", "GIGATRONICS"]
+                or fields[1] != "8541C"
+            ):
+                raise ValueError(f"Expected Gigatronics 8541C: {identity!r}")
+    # }}}
+    return identity
+
+
 def main():
     # {{{ Reuse the GUI's active.ini configuration without creating a window.
     from Instruments.microwave_reflection_gui import (
@@ -39,27 +60,9 @@ def main():
         traceback.print_exception(error)
 
     try:
-        from Instruments.gpib_eth import prologix_connection, gpib_eth
-
-        # {{{ Query identity only. The Gigatronics constructor also selects
-        #     free-running measurements and dBm, so use its transport here.
-        #     Existing Prologix setup includes interface clear (++ifc).
-        with prologix_connection(
-            PROLOGIX_IP, PROLOGIX_PORT, timeout=5
-        ) as controller:
-            with gpib_eth(controller, GIGATRONICS_ADDRESS) as meter:
-                meter.write("*IDN?")
-                identity = meter.readline(complete=True)
-                fields = [x.strip().upper() for x in identity.split(",")]
-                if (
-                    len(fields) != 4
-                    or fields[0] not in ["GIGA-TRONICS", "GIGATRONICS"]
-                    or fields[1] != "8541C"
-                ):
-                    raise ValueError(
-                        f"Expected Gigatronics 8541C: {identity!r}"
-                    )
-        # }}}
+        identity = meter_identity(
+            PROLOGIX_IP, PROLOGIX_PORT, GIGATRONICS_ADDRESS
+        )
         print(f"PASS meter: {identity}; connection closed.")
     except Exception as error:
         failed = True

@@ -79,6 +79,8 @@ class ReflectionWorker(qt6c.QThread):
         offset_V=0,
         observation_ms=10,
         polarity=-1,
+        curve=None,
+        detector_id=None,
         points=101,
         settling_ms=10.0,
         parent=None,
@@ -159,6 +161,38 @@ class ReflectionWorker(qt6c.QThread):
                 meter_averaging="auto",
                 gpib_read_timeout_ms=3000,
             )
+        self.curve = curve
+        if curve is not None:
+            if (
+                measurement != "Scope"
+                or self.calibration
+                or not curve.file_sha256
+                or detector_id != curve.detector_id
+            ):
+                raise ValueError(
+                    "Confirm the detector on the saved calibration."
+                )
+            expected = curve.raw[1].get_prop("acq_params")
+            if any(
+                self.settings[k] != expected[k]
+                for k in (
+                    "channel",
+                    "volts_per_div",
+                    "offset_V",
+                    "observation_ms",
+                    "detector_polarity",
+                    "impedance_ohm",
+                    "coupling",
+                    "probe_ratio",
+                    "bandwidth_Hz",
+                    "acquisition_mode",
+                    "invert",
+                )
+            ):
+                raise ValueError("Scope settings differ from the calibration.")
+            self.settings.update(
+                calibration_sha256=curve.file_sha256, detector_id=detector_id
+            )
         self.powers = [power_dBm]
         self.cancel = Event()
 
@@ -198,7 +232,10 @@ class ReflectionWorker(qt6c.QThread):
         errors = []
         rf_status = "not_connected"
         started = monotonic()
+        converted = None
         try:
+            if self.curve is not None:
+                converted = np.full(len(self.frequencies), np.nan)
             if self.calibration:
                 data = (
                     nddata(
@@ -264,6 +301,24 @@ class ReflectionWorker(qt6c.QThread):
                     self.settings["channel"],
                 )
                 data.set_prop("scope_identification", scope.identification)
+                if self.curve is not None:
+                    identity = self.curve.raw[1].get_prop(
+                        "scope_identification"
+                    )
+                    saved = [x.strip() for x in identity.split(",")]
+                    actual = [
+                        x.strip() for x in scope.identification.split(",")
+                    ]
+                    if (
+                        len(saved) < 3
+                        or not saved[2]
+                        or saved[:3] != actual[:3]
+                        or scope.channel != self.settings["channel"]
+                    ):
+                        raise ValueError(
+                            "Scope identity or channel differs "
+                            "from calibration."
+                        )
                 scope.configure(
                     self.settings["volts_per_div"],
                     self.settings["offset_V"],
@@ -346,36 +401,75 @@ class ReflectionWorker(qt6c.QThread):
                         # Capture a fresh waveform after settling.
                         trace = scope.waveform()
                         if trace.get_prop("clipped"):
+                            scale = self.settings["volts_per_div"]
                             raise ValueError(
-                                f"Scope waveform clipped at {frequency:g} Hz"
+                                f"CH{self.settings['channel']} waveform "
+                                f"clipped at {frequency / 1e9:.9g} GHz "
+                                f"({scale:g} V/div). "
+                                + (
+                                    "Use a lower source power within the "
+                                    "calibration range, or recalibrate with "
+                                    "a larger V/div."
+                                    if self.curve is not None
+                                    else "In Settings → Oscilloscope, "
+                                    "increase Voltage scale (V/div) or "
+                                    "adjust Vertical offset to center the "
+                                    "trace, then retry."
+                                )
                             )
                         header = trace.get_prop("waveform_header")
-                        duration_ms = (
-                            1000
-                            * len(trace.data)
-                            * float(header["Sampling Period"])
-                        )
-                        if not np.allclose(
-                            [
-                                duration_ms,
-                                float(header["Vertical Scale"]),
-                                float(header["Vertical Position"]),
-                            ],
-                            [
-                                self.settings["observation_ms"],
+                        for field, requested, unit in (
+                            (
+                                "Horizontal Scale",
+                                self.settings["observation_ms"] / 10000,
+                                "s/div",
+                            ),
+                            (
+                                "Vertical Scale",
                                 self.settings["volts_per_div"],
+                                "V/div",
+                            ),
+                            (
+                                "Vertical Position",
                                 self.settings["offset_V"],
-                            ],
-                            rtol=1e-4,
-                            atol=1e-9,
+                                "V",
+                            ),
                         ):
+                            actual = float(header[field])
+                            if not np.isclose(
+                                actual, requested, rtol=1e-4, atol=1e-9
+                            ):
+                                raise ValueError(
+                                    f"{field} at {frequency / 1e9:.9g} GHz: "
+                                    f"requested {requested:g} {unit}, scope "
+                                    f"reported {actual:g} {unit}. Check the "
+                                    "timebase, voltage scale, and offset on "
+                                    "the scope. Retry without changing the "
+                                    "front panel during acquisition."
+                                )
+                        # {{{ The scope can return more than ten divisions
+                        #     of memory. Average the centered time window.
+                        interval_ms = 1000 * float(header["Sampling Period"])
+                        observation_ms = self.settings["observation_ms"]
+                        samples = round(observation_ms / interval_ms)
+                        if not 1 <= samples <= len(trace.data):
                             raise ValueError(
-                                "Waveform settings differ from the "
-                                "requested sweep"
+                                f"Cannot average {observation_ms:g} ms at "
+                                f"{frequency / 1e9:.9g} GHz: received "
+                                f"{len(trace.data)} samples spaced "
+                                f"{interval_ms:g} ms apart. Check the scope "
+                                "timebase and record length, then retry."
                             )
-                        value = 1000 * trace.data.mean()
+                        start = (len(trace.data) - samples) // 2
+                        value = (
+                            1000 * trace.data[start : start + samples].mean()
+                        )
+                        # }}}
                         if not np.isfinite(value):
-                            raise ValueError("Invalid detector voltage")
+                            raise ValueError(
+                                "Invalid detector voltage. Check the selected "
+                                "scope channel for a stable DC trace."
+                            )
                     else:
                         value = self.read_meter(meter)
                     if self.calibration:
@@ -385,13 +479,23 @@ class ReflectionWorker(qt6c.QThread):
                     else:
                         data.data[index] = value
                         count += 1
-                        self.progress.emit(
-                            data["frequency", :count].C, len(data.data)
-                        )
+                        snapshot = data["frequency", :count].C
+                        if converted is not None:
+                            converted[index] = self.curve.power_dBm(
+                                frequency, value
+                            )
+                            snapshot.set_prop(
+                                "power_dBm", converted[:count].copy()
+                            )
+                        self.progress.emit(snapshot, len(data.data))
         except Exception as error:
-            errors.append(
-                "\n".join([str(error)] + getattr(error, "__notes__", []))
-            )
+            errors.extend([str(error), *getattr(error, "__notes__", [])])
+            if isinstance(error, OSError):
+                errors.append(
+                    "Check the source USB connection and the receiver's "
+                    "Ethernet connection. Verify the address and port in "
+                    "active.ini before retrying."
+                )
         finally:
             # {{{ Disable RF first; report every cleanup failure independently.
             for name, instrument in [
@@ -418,12 +522,20 @@ class ReflectionWorker(qt6c.QThread):
                 except Exception as error:
                     if name == "Source":
                         rf_status = "unconfirmed"
+                        errors.append(
+                            "Verify RF is off at the source before handling "
+                            "the RF connection."
+                        )
                     errors.append(f"{name} cleanup failed: {error}")
             # }}}
             if data is not None:
                 complete = count == data.data.size
                 if not self.calibration:
                     data = data["frequency", :count].C
+                if converted is not None:
+                    power = converted[:count].copy()
+                    data.set_prop("power_dBm", power)
+                    data.set_prop("invalid_points", int(np.isnan(power).sum()))
                 data.set_prop("complete", complete)
                 data.set_prop(
                     "status",

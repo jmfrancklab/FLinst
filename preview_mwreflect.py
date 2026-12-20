@@ -56,6 +56,7 @@ class PreviewScope:
             "waveform_header",
             {
                 "Sampling Period": self.interval,
+                "Horizontal Scale": self.interval * 10,
                 "Vertical Scale": self.scale,
                 "Vertical Position": self.offset,
             },
@@ -83,6 +84,7 @@ if __name__ == "__main__":
         patch("socket.socket.connect", side_effect=RuntimeError("Mock only")),
     ):
         window = gui.ReflectionWindow(source)
+        window.set_receivers({})
         window.setWindowTitle("MWreflect — mock instrument preview")
         window.fig.suptitle("Mock instrument data", color="white")
         window.rf_path_combo.currentIndexChanged.connect(

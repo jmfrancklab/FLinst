@@ -1,5 +1,6 @@
 """Frequency-dependent HP 423A calibration from paired direct measurements."""
 
+from hashlib import file_digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,6 +19,7 @@ class DetectorCalibration:
     def __init__(self, reference, detector):
         self.raw = reference, detector
         self.detector_id = ""
+        self.file_sha256 = None
         freq = reference.getaxis("frequency")
         powers = reference.getaxis("source_power")
         if not (
@@ -178,15 +180,18 @@ class DetectorCalibration:
                 )
         return result[()] if result.ndim == 0 else result
 
+    def hdf5_write(self, h5path, directory, detector_id):
+        if not detector_id or "Valid" not in self.reason:
+            raise ValueError("A detector ID and a valid curve are required.")
+        coverage = self.coverage.C.set_prop("detector_id", detector_id)
+        for node in (*self.raw, self.power, self.voltage, coverage):
+            node.hdf5_write(h5path, directory=directory)
+
     def save(self, path, detector_id):
         path = Path(path)
         detector_id = detector_id.strip()
-        if not detector_id or "Valid" not in self.reason:
-            raise ValueError("A detector ID and a valid curve are required.")
         with TemporaryDirectory(dir=path.parent) as directory:
-            coverage = self.coverage.C.set_prop("detector_id", detector_id)
-            for node in (*self.raw, self.power, self.voltage, coverage):
-                node.hdf5_write(path.name, directory=directory)
+            self.hdf5_write(path.name, directory, detector_id)
             (Path(directory) / path.name).replace(path)
         self.detector_id = detector_id
 
@@ -261,4 +266,6 @@ class DetectorCalibration:
                         raise ValueError(
                             "Missing detector ID or valid coverage."
                         )
+            with path.open("rb") as file:
+                curve.file_sha256 = file_digest(file, "sha256").hexdigest()
         return curve

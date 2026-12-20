@@ -36,6 +36,13 @@ class CalibrationDialog(qt6w.QDialog):
         self.stage = qt6w.QComboBox()
         self.stage.addItem("Gigatronics reference", "reference")
         self.stage.addItem("Scope — HP 423A detector", "detector")
+        receivers = parent.measurement_combo
+        self.stage.setPalette(receivers.palette())
+        for i, name in enumerate(("Gigatronics", "Scope")):
+            receiver = receivers.model().item(receivers.findData(name))
+            self.stage.model().item(i).setEnabled(receiver.isEnabled())
+        if not self.stage.model().item(0).isEnabled():
+            self.stage.setCurrentIndex(1)
         stages = qt6w.QFormLayout()
         stages.addRow("Calibration stage", self.stage)
         layout.addLayout(stages)

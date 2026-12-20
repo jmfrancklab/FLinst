@@ -467,6 +467,7 @@ class TestReflectionWorker(unittest.TestCase):
                 "waveform_header",
                 {
                     "Sampling Period": 0.005,
+                    "Horizontal Scale": 0.001,
                     "Vertical Scale": 0.01,
                     "Vertical Position": 0,
                 },
@@ -509,11 +510,41 @@ class TestReflectionWorker(unittest.TestCase):
             ],
         )
 
+    def test_extended_scope_memory_averages_requested_window(self):
+        scope = self.scope_fixture()
+        trace = nddata(np.full(25000, 0.03), "t")
+        trace.data[2500:-2500] = -0.002
+        trace.set_prop(
+            "waveform_header",
+            {
+                "Sampling Period": 5e-7,
+                "Horizontal Scale": 0.001,
+                "Vertical Scale": 0.01,
+                "Vertical Position": 0,
+            },
+        )
+        scope.waveform.side_effect = None
+        scope.waveform.return_value = trace
+        data = self.run_worker(
+            measurement="Scope", gds_ip="mock", gds_port=1234
+        )
+        self.assertFalse(self.errors)
+        np.testing.assert_allclose(data.data, [-2, -2, -2])
+
     def test_scope_partial_on_failure_or_cancel(self):
         scope = self.scope_fixture()
         args = dict(measurement="Scope", gds_ip="mock", gds_port=1234)
         read = scope.waveform.side_effect
-        for case in ["clip", "bad duration", "nonfinite", "timeout", "cancel"]:
+        for case in [
+            "clip",
+            "bad duration",
+            "Horizontal Scale",
+            "Vertical Scale",
+            "Vertical Position",
+            "nonfinite",
+            "timeout",
+            "cancel",
+        ]:
             with self.subTest(case=case):
                 self.powers = iter(["-8", "-10", "-20"])
 
@@ -532,6 +563,8 @@ class TestReflectionWorker(unittest.TestCase):
                             trace.data[0] = np.nan
                         elif case == "cancel":
                             self.worker.stop()
+                        else:
+                            trace.get_prop("waveform_header")[case] = 0.02
                     return trace
 
                 scope.waveform.side_effect = capture
@@ -545,6 +578,17 @@ class TestReflectionWorker(unittest.TestCase):
                     "canceled" if case == "cancel" else "error",
                 )
                 self.assertEqual(len(data.data), 2 if case == "cancel" else 1)
+                if case in (
+                    "Horizontal Scale",
+                    "Vertical Scale",
+                    "Vertical Position",
+                ):
+                    self.assertIn(f"{case} at 6 GHz", self.errors[0])
+                    self.assertIn("scope reported 0.02", self.errors[0])
+                    self.assertIn("Retry", self.errors[0])
+                elif case == "clip":
+                    self.assertIn("clipped at 6 GHz", self.errors[0])
+                    self.assertIn("increase Voltage scale", self.errors[0])
         self.events.clear()
         scope.configure.side_effect = ValueError("wrong input impedance")
         data = self.run_worker(**args)

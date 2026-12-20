@@ -117,7 +117,11 @@ class GDS3504:
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{command} requires a finite value")
         deadline = monotonic() + self.timeout
-        self._write(f"{command} {value}", deadline)
+        # The GDS-3504 requires NR3 notation for the bandwidth limit.
+        argument = value
+        if command.endswith(":BWL") and not isinstance(value, str):
+            argument = f"{value:.3E}"
+        self._write(f"{command} {argument}", deadline)
         actual = self._query(command + "?", deadline=deadline)
         if isinstance(value, str):
             long_form = {"VOLT": "VOLTAGE", "SAMP": "SAMPLE"}.get(value)
