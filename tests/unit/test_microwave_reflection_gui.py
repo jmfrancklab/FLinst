@@ -715,6 +715,126 @@ class TestReflectionGUI(unittest.TestCase):
         np.testing.assert_array_equal(saved.data, dialog.raw.data)
         # }}}
 
+    def open_detector_regions(self):
+        dialog = self.open_reference()
+        self.enterContext(mock.patch.object(gui, "GDS_IP", "mock"))
+        self.enterContext(mock.patch.object(gui, "GDS_PORT", 3002))
+        dialog.start_power.setText("-30")
+        dialog.stop_power.setText("-10")
+        dialog.step.setText("5")
+        self.bench.powers = iter(np.repeat([-30, -25, -20, -15, -10], 9))
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        path = pathlib.Path(self.directory.name) / "reference.h5"
+        with mock.patch.object(self.window, "output_path", return_value=path):
+            dialog.save_button.click()
+        dialog.stage.setCurrentIndex(1)
+        self.bench.events.clear()
+        return dialog, self.bench.scope_fixture()
+
+    def test_detector_regions_overlap_and_save_independently(self):
+        from Instruments.mwreflect_calibration import CurveReview
+        from Instruments.mwreflect_curve import DetectorCalibration
+
+        dialog, scope = self.open_detector_regions()
+        self.bench.powers = iter(np.repeat([-1, -3, -7, -6, -17, -16, -35], 9))
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        self.assertEqual(dialog.progress.value(), 63)
+        self.assertIn("63 / 63 readings", dialog.status.text())
+        self.assertEqual(scope.waveform.call_count, 63)
+        self.assertEqual(
+            [e[1] for e in self.bench.events if e[0] == "power"],
+            [-30, -25, -20, -20, -15, -15, -10],
+        )
+        dialog.region.setCurrentIndex(0)
+        np.testing.assert_array_equal(dialog.raw.data[-1], -7)
+        self.assertEqual(dialog.records["reference"][0].data.shape, (5, 3, 3))
+        review = CurveReview(dialog)
+        self.assertEqual(review.region.count(), 3)
+        review.identity.setText("HP-test")
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getExistingDirectory",
+            return_value=self.directory.name,
+        ):
+            dialog.save_button.click()
+            review.save_button.click()
+        review.close()
+        for kind in ("pairs", "calibrations"):
+            files = sorted(
+                pathlib.Path(self.directory.name).glob(f"HP423A_{kind}_*/*.h5")
+            )
+            self.assertEqual(len(files), 3, dialog.status.text())
+            for path, scale, levels, first in zip(
+                files,
+                [0.002, 0.005, 0.01],
+                [[-30, -25, -20], [-20, -15], [-15, -10]],
+                [-1, -6, -16],
+            ):
+                curve = DetectorCalibration.load(
+                    path, allow_pair=kind == "pairs"
+                )
+                reference, detector = curve.raw
+                np.testing.assert_array_equal(reference.data[:, 0, 0], levels)
+                np.testing.assert_array_equal(detector.data[0], first)
+                self.assertEqual(
+                    detector.get_prop("acq_params")["volts_per_div"], scale
+                )
+                self.assertEqual(
+                    reference.get_prop("acq_params")["start_dBm"], levels[0]
+                )
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getOpenFileName",
+            return_value=(str(dialog.reference_path), ""),
+        ):
+            dialog.load_button.click()
+        self.assertEqual(dialog.region.count(), 0)
+        self.assertIsNone(dialog.raw)
+        self.assertTrue(dialog.start_button.isEnabled())
+
+    def test_clip_retries_only_current_region_and_stop_keeps_curves(self):
+        from Instruments.mwreflect_calibration import CurveReview
+
+        dialog, scope = self.open_detector_regions()
+        # {{{ Clip the second region, then stop during the third.
+        self.bench.powers = iter(
+            [-1] * 9
+            + [-3] * 9
+            + [-7] * 9
+            + [-6] * 9
+            + [-30, -30]
+            + [-8] * 9
+            + [-30] * 9
+            + [-16]
+        )
+        self.bench.hook = lambda event: (
+            dialog.worker.stop()
+            if event[0] == "capture" and scope.waveform.call_count == 57
+            else None
+        )
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        self.assertEqual(
+            [e[1] for e in self.bench.events if e[0] == "power"],
+            [-30, -25, -20, -20, -15, -20, -15, -15],
+        )
+        self.assertEqual(dialog.raw.get_prop("status"), "canceled")
+        self.assertEqual(dialog.raw.get_prop("rf_status"), "off")
+        self.assertEqual(dialog.progress.maximum(), 63)
+        dialog.region.setCurrentIndex(1)
+        self.assertEqual(
+            dialog.raw.get_prop("acq_params")["volts_per_div"], 0.01
+        )
+        np.testing.assert_array_equal(dialog.raw.data[0], -8)
+        review = CurveReview(dialog)
+        review.identity.setText("HP-test")
+        self.assertEqual(len(review.valid_curves), 2)
+        self.assertTrue(review.save_button.isEnabled())
+        review.close()
+        # }}}
+
     def test_reference_invalid_settings_open_no_measurement_connection(self):
         dialog = self.open_reference()
         for start, stop, step in [

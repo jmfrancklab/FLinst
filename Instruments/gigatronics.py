@@ -28,8 +28,11 @@ class gigatronics(gpib_eth):
 
     def read_power(self):
         """Read standard-mode power in dBm or return -999.9 on bad replies."""
-        # 8540C manual 30280, section 3.1.7. readline strips CR/LF.
-        return self.demand(r"[+-][0-9]\.[0-9]{4}E[+-][0-9]{2}")
+        # Manual 30280, section 3.1.7 shows one digit before the decimal.
+        # Firmware 4.12 also returns -31.011E+00. Require all five digits.
+        return self.demand(
+            r"[+-](?:[0-9]\.[0-9]{4}|[0-9]{2}\.[0-9]{3})E[+-][0-9]{2}"
+        )
 
     def demand(self, value, tries=5):
         """Demand a numeric reply matching the regular expression `value`."""

@@ -217,6 +217,9 @@ class ReflectionWorker(qt6c.QThread):
             )
 
     def run(self):
+        self.acquire()
+
+    def acquire(self):
         """Acquire one sweep and publish its final trace after RF cleanup."""
         source = meter = scope = connection = data = None
         scope_mode = self.settings["measurement"] == "Scope"
@@ -471,7 +474,7 @@ class ReflectionWorker(qt6c.QThread):
                             )
                         if scales is not None:
                             scales[index] = scale
-                        # {{{ Keep one scale for the entire detector grid.
+                        # {{{ Keep one scale within each detector region.
                         #     Resolve multiple clips here before restarting.
                         if self.calibration and scale != previous_scale:
                             if self.cancel.is_set():
@@ -481,12 +484,13 @@ class ReflectionWorker(qt6c.QThread):
                                 source.rf = False
                                 data.data.fill(np.nan)
                                 count = 0
-                                self.readings.emit(0)
+                                self.readings.emit(self.reading_offset)
                             params = data.get_prop("acq_params")
                             params["volts_per_div"] = scale
                             self.ranging.emit(
-                                f"Acquiring detector at {scale:g} V/div "
-                                "from the first point after clipping."
+                                f"Clipping at {frequency / 1e9:g} GHz. "
+                                f"Retrying {self.powers[0]:g} to "
+                                f"{self.powers[-1]:g} dBm at {scale:g} V/div."
                             )
                             if restart:
                                 break
@@ -508,7 +512,7 @@ class ReflectionWorker(qt6c.QThread):
                     ] = value
                     count += 1
                     if self.calibration:
-                        self.readings.emit(count)
+                        self.readings.emit(self.reading_offset + count)
                     elif converted is not None:
                         converted[index] = self.curve.power_dBm(
                             frequency, value
@@ -599,6 +603,7 @@ class ReflectionWorker(qt6c.QThread):
             self.result.emit(data)
             if errors:
                 self.failed.emit("\n".join(errors))
+        return data
 
 
 # SINGLE_USE_EXCEPTION Also used when loading a saved reference grid.
@@ -633,6 +638,7 @@ class CalibrationWorker(ReflectionWorker):
         step_dB,
         *,
         reference=None,
+        auto_scale=False,
         **settings,
     ):
         scope = reference is not None
@@ -666,6 +672,20 @@ class CalibrationWorker(ReflectionWorker):
                 "A complete reference on the same grid is required."
             )
         self.powers = powers
+        self.reading_offset = 0
+        self.regions = []
+        if scope and auto_scale:
+            # {{{ HP 423A at 7 GHz, zero offset, 20% headroom. Assign
+            #     each interval to the scale for its higher power. Adjacent
+            #     regions measure their shared endpoint on both scales.
+            limits = [-16, -12, -9, -5, 1, 6, 12, 17]
+            ranges = np.searchsorted(limits, powers[1:])
+            edges = np.r_[0, np.flatnonzero(np.diff(ranges)) + 1, len(ranges)]
+            for first, last in zip(edges[:-1], edges[1:]):
+                self.regions.append(
+                    (powers[first : last + 1], SCOPE_SCALES[ranges[first]])
+                )
+            # }}}
         del self.settings["power_dBm"]
         self.settings.update(
             start_dBm=start_dBm,
@@ -674,3 +694,24 @@ class CalibrationWorker(ReflectionWorker):
             repeats=3,
             stage="detector_voltage" if scope else "gigatronics_reference",
         )
+
+    def run(self):
+        if not self.regions:
+            return super().run()
+        for powers, scale in self.regions:
+            if self.cancel.is_set():
+                break
+            self.powers = powers
+            self.settings.update(
+                start_dBm=float(powers[0]),
+                stop_dBm=float(powers[-1]),
+                volts_per_div=scale,
+            )
+            self.ranging.emit(
+                f"Detector: {powers[0]:g} to {powers[-1]:g} dBm "
+                f"at {scale:g} V/div"
+            )
+            raw = self.acquire()
+            if raw is None or raw.get_prop("status") != "complete":
+                break
+            self.reading_offset += raw.data.size

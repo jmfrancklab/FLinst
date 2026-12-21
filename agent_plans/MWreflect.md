@@ -97,17 +97,27 @@ detector output to the scope. Click **Acquire Detector** to replay the saved
 grid. The source model and serial must match. Each cell records three fresh
 waveform means.
 
-The detector stage starts at the selected **Voltage scale**. If a waveform
-clips, MWreflect widens the scale until a fresh capture at that point fits.
-If any readings were already accepted, it turns RF off, clears the detector
-grid, and starts again at the lowest power and first frequency. The saved
-Gigatronics reference stays intact. The status line shows the new scale.
-All retained detector readings use one scale, which is saved and restored
-for calibrated sweeps. Start near the expected scale to avoid long repeats.
-Clipping at 5 V/div stops acquisition and retains the last partial grid.
+**Auto-scale by power region** is on by default. Starting scales come from
+the 7 GHz HP 423A survey at zero offset with 20% headroom. The limits are
+estimates for other frequencies and setups. Each interval uses the first
+scale that covers its higher requested source power.
 
-**Save Paired Data…** writes both stages to HDF5. The detector readings,
-mean, and sample standard deviation are in mV.
+| Upper source power (dBm) | −16 | −12 | −9 | −5 | +1 | +6 | +12 | +17 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Starting scale (mV/div) | 2 | 5 | 10 | 20 | 50 | 100 | 200 | 500 |
+
+For example, a −30 to −10 dBm grid in 5 dB steps gives three regions,
+−30 to −20, −20 to −15, and −15 to −10 dBm. The scope measures each
+shared endpoint independently at both scales using the same Gigatronics
+reference. If a waveform clips, MWreflect widens the scale and repeats
+only the current region. Completed regions remain available after **Stop**
+or an error. Clipping at 5 V/div stops acquisition. Clear the checkbox to
+use one region starting at the selected **Voltage scale**.
+
+Use the region selector to inspect readings. **Save All Pairs…** creates a
+new folder with one HDF5 file per acquired region, including partial data.
+For one region, use **Save Paired Data…**. Each file contains the matching
+reference levels and detector readings, mean, and sample SD in mV.
 
 Use **Close**, **Esc**, or the window close control to return to MWreflect.
 During acquisition, closing requests Stop and waits for instrument cleanup.
@@ -133,6 +143,13 @@ Enter the physical HP 423A serial number or a stable bench label and click
 their instrument and scope settings, the measured voltage and mW knots with
 sample SDs, and the valid voltage interval and status at every frequency.
 At least one frequency must be usable to save a calibration.
+
+For multiple regions, select a region to review, enter the detector ID,
+and click **Save Valid Regions…**. The button shows how many regions
+qualify. Each qualifying region gets a separate version 1 file in a new
+folder. Filenames identify the actual scale and requested power range.
+Load the file covering the expected detector voltage for a live sweep.
+The sweep stays on that file's scale. No curves are joined across scales.
 
 Conversion accepts signed detector mV. At a measured frequency it
 interpolates mW between neighboring voltage knots. Between frequencies it

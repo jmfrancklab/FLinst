@@ -1,5 +1,6 @@
 """Paired direct-source measurements for HP 423A calibration."""
 
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,6 +19,35 @@ from Instruments.microwave_reflection_worker import (
 )
 
 
+def save_regions(parent, regions, detector_id=None):
+    """Write independent HDF5 files together in a new folder."""
+    folder = qt6w.QFileDialog.getExistingDirectory(
+        parent, "Choose a location for a new HP 423A folder"
+    )
+    if not folder:
+        return
+    kind = "calibrations" if detector_id else "pairs"
+    dest = Path(folder) / f"HP423A_{kind}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+    with TemporaryDirectory(dir=folder) as directory:
+        staged = Path(directory) / dest.name
+        staged.mkdir()
+        for i, region in enumerate(regions, 1):
+            raw = region.raw[1] if detector_id else region[1][0]
+            params = raw.get_prop("acq_params")
+            name = (
+                f"{i:02d}_{1000 * params['volts_per_div']:g}mV_div_"
+                f"{params['start_dBm']:g}_to_{params['stop_dBm']:g}dBm.h5"
+            )
+            if detector_id:
+                region.hdf5_write(name, str(staged), detector_id)
+            else:
+                for stage in region:
+                    for node in stage:
+                        node.hdf5_write(name, directory=str(staged))
+        staged.rename(dest)
+    parent.status.setText(f"Saved {len(regions)} {kind} in {dest}")
+
+
 class CalibrationDialog(qt6w.QDialog):
     def __init__(self, parent, ip, port, address):
         super().__init__(parent)
@@ -31,6 +61,7 @@ class CalibrationDialog(qt6w.QDialog):
         )
         self.worker = self.raw = self.reference_path = None
         self.records = {}
+        self.regions = []
         self.closing = False
         layout = qt6w.QVBoxLayout(self)
         self.stage = qt6w.QComboBox()
@@ -65,6 +96,13 @@ class CalibrationDialog(qt6w.QDialog):
         self.settling.setRange(0, 10000)
         self.settling.setValue(10)
         form.addRow("Additional settling / ms", self.settling)
+        self.auto_scale = qt6w.QCheckBox("Auto-scale by power region")
+        self.auto_scale.setChecked(True)
+        self.auto_scale.setToolTip(
+            "Start from the 7 GHz HP 423A ranges with 20% headroom. "
+            "Clear to use one scale starting at the selected V/div."
+        )
+        form.addRow(self.auto_scale)
 
         self.start_button = qt6w.QPushButton("Acquire Reference")
         self.stop_button = qt6w.QPushButton("Stop")
@@ -92,6 +130,8 @@ class CalibrationDialog(qt6w.QDialog):
 
         self.inspector = qt6w.QGroupBox("Reference readings")
         inspect_form = qt6w.QFormLayout(self.inspector)
+        self.region = qt6w.QComboBox()
+        inspect_form.addRow(self.region)
         self.level = qt6w.QSpinBox()
         self.point = qt6w.QSpinBox()
         for label, field in [
@@ -112,6 +152,7 @@ class CalibrationDialog(qt6w.QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.stage.currentIndexChanged.connect(self.select_stage)
+        self.region.currentIndexChanged.connect(self.select_stage)
         self.select_stage()
 
     @property
@@ -119,18 +160,28 @@ class CalibrationDialog(qt6w.QDialog):
         return self.stage.currentData() == "detector"
 
     def select_stage(self):
+        if self.detector and self.region.currentIndex() >= 0:
+            self.records["detector"] = self.regions[
+                self.region.currentIndex()
+            ][1]
         self.raw, self.mean, self.scatter = self.records.get(
             self.stage.currentData(), (None, None, None)
         )
+        self.auto_scale.setVisible(self.detector)
+        self.region.setVisible(self.detector and len(self.regions) > 1)
         if self.detector:
             self.instructions.setText(
                 "With RF off, replace the Gigatronics sensor with the HP 423A "
                 "at the same RF cable endpoint. Connect its output to the "
-                "scope. Clipping widens the selected V/div and restarts "
-                "the detector stage at one scale."
+                "scope. Auto-scale measures shared endpoints on both scales. "
+                "Clipping retries only the current region."
             )
             self.start_button.setText("Acquire Detector")
-            self.save_button.setText("Save Paired Data…")
+            self.save_button.setText(
+                "Save All Pairs…"
+                if len(self.regions) > 1
+                else "Save Paired Data…"
+            )
             self.status.setText(
                 f"Reference: {self.reference_path.name}"
                 if self.reference_path
@@ -168,6 +219,7 @@ class CalibrationDialog(qt6w.QDialog):
         ):
             field.setEnabled(idle and not self.detector)
         self.review_button.setEnabled(idle)
+        self.auto_scale.setEnabled(idle)
         self.stage.setEnabled(idle)
         self.load_button.setEnabled(idle)
         self.start_button.setEnabled(
@@ -197,6 +249,7 @@ class CalibrationDialog(qt6w.QDialog):
             worker = CalibrationWorker(
                 self.parent().source,
                 *powers,
+                auto_scale=self.detector and self.auto_scale.isChecked(),
                 reference=(
                     self.records["reference"][0] if self.detector else None
                 ),
@@ -213,6 +266,8 @@ class CalibrationDialog(qt6w.QDialog):
             self.status.setText(f"Cannot start acquisition: {error}")
             return
         self.worker = worker
+        self.regions.clear()
+        self.region.clear()
         if self.detector:
             self.records.pop("detector", None)
         else:
@@ -220,9 +275,8 @@ class CalibrationDialog(qt6w.QDialog):
             self.reference_path = None
         self.raw = None
         self.update_controls()
-        self.progress.setRange(
-            0, len(worker.powers) * len(worker.frequencies) * 3
-        )
+        levels = len(worker.powers) + max(0, len(worker.regions) - 1)
+        self.progress.setRange(0, levels * len(worker.frequencies) * 3)
         self.progress.setValue(0)
         self.status.setText(f"Acquiring {self.stage.currentText()}…")
         worker.readings.connect(self.progress.setValue)
@@ -273,7 +327,30 @@ class CalibrationDialog(qt6w.QDialog):
         scatter.data = sd
         self.records[stage] = raw, mean, scatter
         # }}}
-        self.select_stage()
+        if detector:
+            # {{{ Pair this scale only with its measured reference levels.
+            powers = raw.getaxis("source_power")
+            reference = self.records["reference"]
+            axis = reference[0].getaxis("source_power")
+            first = int(np.searchsorted(axis, powers[0]))
+            if len(powers) != len(axis):
+                reference = tuple(
+                    node["source_power", first : first + len(powers)].C
+                    for node in reference
+                )
+                for node in reference:
+                    node.get_prop("acq_params").update(
+                        start_dBm=float(powers[0]), stop_dBm=float(powers[-1])
+                    )
+            self.regions.append((reference, self.records[stage]))
+            scale = raw.get_prop("acq_params")["volts_per_div"]
+            self.region.addItem(
+                f"{powers[0]:g} to {powers[-1]:g} dBm · {scale:g} V/div"
+            )
+            self.region.setCurrentIndex(len(self.regions) - 1)
+            # }}}
+        else:
+            self.select_stage()
 
     def show_readings(self):
         raw = self.raw
@@ -282,14 +359,17 @@ class CalibrationDialog(qt6w.QDialog):
         self.level.setValue(1)
         self.point.setValue(1)
         self.inspect()
-        count = int(np.isfinite(raw.data).sum())
-        self.progress.setRange(0, raw.data.size)
-        self.progress.setValue(count)
+        if self.worker is None:
+            self.progress.setRange(0, raw.data.size)
+            self.progress.setValue(int(np.isfinite(raw.data).sum()))
         message = (
-            f"{raw.get_prop('status').capitalize()} · {count} / "
-            f"{raw.data.size} readings · RF {raw.get_prop('rf_status')}"
+            f"{raw.get_prop('status').capitalize()} · "
+            f"{self.progress.value()} / {self.progress.maximum()} readings "
+            f"· RF {raw.get_prop('rf_status')}"
         )
-        if self.detector:
+        if self.detector and len(self.regions) > 1:
+            message += f" · Region {self.region.currentIndex() + 1}"
+        elif self.detector:
             message += (
                 f" · {raw.get_prop('acq_params')['volts_per_div']:g} V/div"
             )
@@ -318,6 +398,12 @@ class CalibrationDialog(qt6w.QDialog):
         )
 
     def save(self):
+        if self.detector and len(self.regions) > 1:
+            try:
+                save_regions(self, self.regions)
+            except Exception as error:
+                qt6w.QMessageBox.warning(self, "Pair save failed", str(error))
+            return
         path = self.parent().output_path(
             self.save_button.text().rstrip("…"),
             "HDF5 (*.h5 *.hdf5)",
@@ -328,12 +414,12 @@ class CalibrationDialog(qt6w.QDialog):
         try:
             with TemporaryDirectory(dir=path.parent) as directory:
                 stages = (
-                    ("reference", "detector")
+                    self.regions[0]
                     if self.detector
-                    else ("reference",)
+                    else (self.records["reference"],)
                 )
                 for stage in stages:
-                    for node in self.records[stage]:
+                    for node in stage:
                         node.hdf5_write(path.name, directory=directory)
                 (Path(directory) / path.name).replace(path)
         except Exception as error:
@@ -408,8 +494,10 @@ class CalibrationDialog(qt6w.QDialog):
         except Exception as error:
             qt6w.QMessageBox.warning(self, "Reference load failed", str(error))
             return
-        self.reference_path = path if status == "complete" else None
+        self.region.clear()
+        self.regions.clear()
         self.records.clear()
+        self.reference_path = path if status == "complete" else None
         self.set_readings(raw)
         self.show_grid(raw)
         self.status.setText(f"Loaded {status} reference from {path}")
@@ -441,8 +529,9 @@ class CurveReview(qt6w.QDialog):
         self.setPalette(parent.palette())
         self.setAutoFillBackground(True)
         self.resize(760, 540)
-        self.curve = None
         layout = qt6w.QVBoxLayout(self)
+        self.region = qt6w.QComboBox()
+        layout.addWidget(self.region)
         row = qt6w.QHBoxLayout()
         layout.addLayout(row)
         row.addWidget(qt6w.QLabel("Frequency index"))
@@ -477,23 +566,37 @@ class CurveReview(qt6w.QDialog):
         self.status.setText(
             "Open a paired HDF5 measurement or a saved calibration."
         )
-        if "detector" in parent.records:
+        for i, (reference, detector) in enumerate(parent.regions):
             try:
-                self.curve = DetectorCalibration(
-                    parent.records["reference"][0],
-                    parent.records["detector"][0],
-                )
+                curve = DetectorCalibration(reference[0], detector[0])
             except (ValueError, KeyError) as error:
-                self.status.setText(str(error))
+                curve = str(error)
+            self.region.addItem(parent.region.itemText(i), curve)
+        self.region.setCurrentIndex(parent.region.currentIndex())
+        self.region.currentIndexChanged.connect(self.draw)
         self.draw()
 
-    def update_save(self):
-        self.save_button.setEnabled(
-            bool(
-                self.curve
-                and "Valid" in self.curve.reason
-                and self.identity.text().strip()
+    @property
+    def valid_curves(self):
+        return [
+            curve
+            for i in range(self.region.count())
+            if isinstance(
+                curve := self.region.itemData(i), DetectorCalibration
             )
+            and "Valid" in curve.reason
+        ]
+
+    def update_save(self):
+        count = len(self.valid_curves)
+        total = self.region.count()
+        self.save_button.setText(
+            f"Save Valid Regions ({count}/{total})…"
+            if total > 1
+            else "Save Calibration…"
+        )
+        self.save_button.setEnabled(
+            bool(count and self.identity.text().strip())
         )
 
     def draw(self):
@@ -506,9 +609,12 @@ class CurveReview(qt6w.QDialog):
         self.axes.yaxis.label.set_color("white")
         self.axes.set_xlabel("Polarity-corrected detector voltage / mV")
         self.axes.set_ylabel("Gigatronics reference power / mW")
-        self.frequency.setEnabled(self.curve is not None)
-        if self.curve is not None:
-            curve = self.curve
+        self.region.setVisible(self.region.count() > 1)
+        curve = self.region.currentData()
+        self.frequency.setEnabled(isinstance(curve, DetectorCalibration))
+        if isinstance(curve, str):
+            self.status.setText(curve)
+        elif curve is not None:
             self.frequency.setMaximum(len(curve.reason))
             j = self.frequency.value() - 1
             hz = curve.power.getaxis("frequency")[j]
@@ -550,27 +656,32 @@ class CurveReview(qt6w.QDialog):
                 self, "Cannot open calibration data", str(error)
             )
             return
-        self.curve = curve
+        self.region.clear()
+        self.region.addItem(Path(filename).name, curve)
         self.frequency.setValue(1)
         self.identity.setText(curve.detector_id)
-        self.draw()
 
     def save(self):
-        path = (
-            self.parent()
-            .parent()
-            .output_path(
-                "Save Calibration", "HDF5 (*.h5 *.hdf5)", [".h5", ".hdf5"]
-            )
-        )
-        if path is not None:
-            try:
-                self.curve.save(path, self.identity.text())
-            except Exception as error:
-                qt6w.QMessageBox.warning(
-                    self, "Calibration save failed", str(error)
+        try:
+            if self.region.count() > 1:
+                save_regions(
+                    self, self.valid_curves, self.identity.text().strip()
                 )
                 return
-            self.status.setText(
-                f"Saved calibration for {self.curve.detector_id} to {path}"
+            path = (
+                self.parent()
+                .parent()
+                .output_path(
+                    "Save Calibration", "HDF5 (*.h5 *.hdf5)", [".h5", ".hdf5"]
+                )
+            )
+            if path is not None:
+                curve = self.region.currentData()
+                curve.save(path, self.identity.text())
+                self.status.setText(
+                    f"Saved calibration for {curve.detector_id} to {path}"
+                )
+        except Exception as error:
+            qt6w.QMessageBox.warning(
+                self, "Calibration save failed", str(error)
             )
