@@ -1,13 +1,12 @@
-"""Disposable MWreflect preview. Run python preview_mwreflect.py."""
+"""Offline MWreflect preview. Run python Previews/preview_mwreflect.py."""
 
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 from pyspecdata import nddata
-
-from Instruments import microwave_reflection_gui as gui
 
 
 class PreviewMeter:
@@ -74,6 +73,10 @@ class PreviewScope:
 
 
 if __name__ == "__main__":
+    # Preview the working tree even when FLInst is installed.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from Instruments import microwave_reflection_gui as gui
+
     # SINGLE_USE_EXCEPTION Keep QApplication alive while building the window.
     app = gui.qt6w.QApplication(sys.argv)
     # SINGLE_USE_EXCEPTION The preview callbacks also read this source.
