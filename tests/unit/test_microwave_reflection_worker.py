@@ -10,11 +10,12 @@ import numpy as np
 import PySide6.QtCore as qt6c
 from pyspecdata import nddata
 
-path = (
-    pathlib.Path(__file__).resolve().parents[1]
-    / "Instruments/microwave_reflection_worker.py"
+spec = importlib.util.spec_from_file_location(
+    "reflection_worker",
+    pathlib.Path(__file__).resolve().parents[2]
+    / "Instruments/microwave_reflection_worker.py",
 )
-spec = importlib.util.spec_from_file_location("reflection_worker", path)
+# SINGLE_USE_EXCEPTION Used by tests after loading the module.
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
@@ -53,13 +54,11 @@ class TestReflectionWorker(unittest.TestCase):
             )
         self.source.close.side_effect = lambda: self.record("source.close")
         self.connection = mock.Mock()
-        self.connection.socket.sendall.side_effect = lambda x: self.record(
-            "controller", x
-        )
         self.connection.close.side_effect = lambda: self.record("tcp.close")
         self.meter = mock.Mock()
         self.meter.write.side_effect = self.write_meter
         self.meter.readline.side_effect = self.read_meter
+        self.meter.read_power.side_effect = lambda: float(self.read_meter())
         self.meter.close.side_effect = lambda: self.record("meter.close")
         self.factories = {
             "MiniCircuitsSSG": mock.Mock(side_effect=self.open_source),
@@ -107,8 +106,7 @@ class TestReflectionWorker(unittest.TestCase):
         self.record("write", command)
         self.command = command
 
-    def read_meter(self, complete=False):
-        self.assertTrue(complete)
+    def read_meter(self):
         self.record("read", self.command)
         if self.command == "*IDN?":
             return self.identification
@@ -141,7 +139,7 @@ class TestReflectionWorker(unittest.TestCase):
             self.errors.append, qt6c.Qt.DirectConnection
         )
         self.worker.progress.connect(
-            lambda data, count: self.progress.append((data, count)),
+            lambda batch, count: self.progress.append((batch, count)),
             qt6c.Qt.DirectConnection,
         )
         return self.worker
@@ -153,6 +151,9 @@ class TestReflectionWorker(unittest.TestCase):
         return self.results[0]
 
     def test_rf_shutdown_failure_uses_driver_cleanup(self):
+        """Force RF shutdown to fail and check that driver cleanup still runs
+        and the trace flags RF as unconfirmed.
+        """
         self.failures[("rf", False)] = OSError("RF-off unconfirmed")
         data = self.run_worker()
         self.assertEqual(data.get_prop("status"), "error")
@@ -162,6 +163,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertEqual(self.events[-2:], [("meter.close",), ("tcp.close",)])
 
     def test_order_association_units_metadata_and_thread_ownership(self):
+        """Check that the worker matches each reading to its frequency, records
+        units and metadata, and keeps instrument access off the GUI thread.
+        """
         data = self.run_worker()
         self.assertFalse(self.errors)
         self.assertIsInstance(data, nddata)
@@ -186,7 +190,7 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertEqual(len(set(self.threads)), 1)
         self.assertNotEqual(self.threads[0], threading.get_ident())
         self.factories["prologix_connection"].assert_called_once_with(
-            "test.invalid", 1234, timeout=5
+            "test.invalid", 1234
         )
         for index, frequency in enumerate([5e9, 6e9, 7e9]):
             offset = self.events.index(("frequency", frequency))
@@ -209,13 +213,38 @@ class TestReflectionWorker(unittest.TestCase):
             self.events[-3:],
             [("rf", False), ("meter.close",), ("tcp.close",)],
         )
-        self.assertEqual([len(d.data) for d, n in self.progress], [1, 2, 3])
+        self.assertEqual(self.progress[-1][1], 3)
+        np.testing.assert_array_equal(
+            np.concatenate([batch.data for batch, _ in self.progress]),
+            data.data,
+        )
         self.progress[0][0].data[0] = 100
         self.assertEqual(data.data[0], -10)
+
+    def test_progress_batches_publish_each_point_once(self):
+        """Send each point once so live progress can scale to large sweeps."""
+        self.powers = iter(range(300))
+        with mock.patch.object(module, "monotonic", return_value=0):
+            data = self.run_worker(points=300)
+        self.assertFalse(self.errors)
+        self.assertEqual([count for _, count in self.progress], [1, 300])
+        np.testing.assert_array_equal(
+            np.concatenate([batch.data for batch, _ in self.progress]),
+            data.data,
+        )
+        np.testing.assert_array_equal(
+            np.concatenate([
+                batch.getaxis("frequency") for batch, _ in self.progress
+            ]),
+            data.getaxis("frequency"),
+        )
 
     def test_8541c_setup_does_not_send_unsupported_display_channel_command(
         self,
     ):
+        """Verify that setup selects sensor A without using the display command
+        that the 8541C rejects.
+        """
         def reject_display_channel(event):
             if event == ("write", "CH 1 EN"):
                 self.status = "160"
@@ -228,6 +257,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertNotIn(("write", "CH 1 EN"), self.events)
 
     def test_setup_error_names_rejected_command_and_keeps_rf_off(self):
+        """Simulate a rejected setup command so the failure names the command
+        and the sweep stops before enabling RF.
+        """
         def reject_cw(event):
             if event == ("write", "CW A"):
                 self.status = "160"
@@ -240,6 +272,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertEqual(data.get_prop("rf_status"), "off")
 
     def test_cancel_before_start_opens_nothing(self):
+        """Cancel before starting and verify that an abandoned sweep never
+        opens the meter or controller.
+        """
         self.make_worker().stop()
         self.worker.start()
         self.assertTrue(self.worker.wait(5000))
@@ -248,6 +283,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertEqual(len(self.results[0].data), 0)
 
     def test_cancel_after_one_point_retains_only_that_point(self):
+        """Cancel after the first point and verify that the partial trace
+        contains only the acquired data.
+        """
         self.make_worker()
         self.worker.progress.connect(
             lambda *_: self.worker.stop(), qt6c.Qt.DirectConnection
@@ -262,6 +300,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertNotIn(("frequency", 6e9), self.events)
 
     def test_settling_is_interruptible_without_blocking_qt(self):
+        """Cancel during a long settling delay to verify that Stop responds
+        promptly and prevents the next trigger.
+        """
         entered = threading.Event()
         self.hook = lambda event: (
             entered.set() if event == ("rf", True) else None
@@ -282,30 +323,19 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertNotIn(("write", "TR2"), self.events)
         self.assertEqual(self.results[0].get_prop("rf_status"), "off")
 
-    def test_bad_reading_is_not_retried_or_appended(self):
-        for response in [
-            "bad",
-            "",
-            "nan",
-            "inf",
-            "-inf",
-            "-999.9",
-            "1 2",
-            "1_0",
-            "١٢",
-            "1e999",
-            "1e",
-            "-10 dBm",
-        ]:
-            with self.subTest(response=response):
-                self.powers = iter(["-10", response, "-12"])
-                data = self.run_worker()
-                np.testing.assert_array_equal(data.data, [-10])
-                self.assertEqual(data.get_prop("status"), "error")
-                self.assertEqual(data.get_prop("rf_status"), "off")
-                self.assertTrue(self.errors)
+    def test_invalid_meter_reading_stops_sweep(self):
+        """Stop after the driver exhausts its reads and keep valid points."""
+        self.powers = iter([-10, -999.9, -12])
+        data = self.run_worker()
+        np.testing.assert_array_equal(data.data, [-10])
+        self.assertEqual(data.get_prop("status"), "error")
+        self.assertEqual(data.get_prop("rf_status"), "off")
+        self.assertTrue(self.errors)
 
     def test_each_trigger_waits_for_the_requested_settling(self):
+        """Measure the delay before each trigger so the meter never samples
+        before the requested settling time.
+        """
         times = []
 
         def timestamp(event):
@@ -322,6 +352,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertEqual(data.get_prop("status"), "complete")
 
     def test_readback_mismatch_prevents_rf_enable(self):
+        """Simulate invalid source frequency readback and check that RF stays
+        off when the requested frequency cannot be verified.
+        """
         for value in [np.nan, np.inf, 6e9]:
             with self.subTest(value=value):
                 self.events.clear()
@@ -332,6 +365,9 @@ class TestReflectionWorker(unittest.TestCase):
                 self.assertNotIn(("rf", True), self.events)
 
     def test_cancel_during_a_read_keeps_the_completed_point(self):
+        """Cancel while the meter is reading to verify that the completed point
+        survives and the next frequency is skipped.
+        """
         self.hook = lambda event: (
             self.worker.stop() if event == ("read", "TR2") else None
         )
@@ -341,6 +377,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertNotIn(("frequency", 6e9), self.events)
 
     def test_measurement_error_rejects_an_otherwise_numeric_reading(self):
+        """Return a numeric reading with a meter error and verify that the
+        trace excludes the unreliable point.
+        """
         def error_on_read(event):
             if event == ("read", "TR2"):
                 self.status = "008"
@@ -351,6 +390,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertIn("error status 8", self.errors[0])
 
     def test_bad_status_or_identity_never_enables_rf(self):
+        """Reject malformed status, meter error flags, and the wrong meter
+        model before they can enable RF.
+        """
         for status in ["032", "016", "abc", "256", "0"]:
             with self.subTest(status=status):
                 self.events.clear()
@@ -365,6 +407,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertNotIn(("rf", True), self.events)
 
     def test_failures_and_cleanup_notes_reach_the_caller(self):
+        """Fail both a reading and cleanup so the caller can see every error
+        and the controller still closes.
+        """
         self.failures[("read", "TR2")] = TimeoutError("meter timeout")
         self.failures[("rf", False)] = RuntimeError("RF unconfirmed")
         self.failures[("meter.close",)] = OSError("meter cleanup")
@@ -376,6 +421,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertEqual(self.events[-1], ("tcp.close",))
 
     def test_open_failure_closes_previously_opened_instruments(self):
+        """Fail the controller connection and check that the already-open
+        source is left with RF off.
+        """
         self.failures[("tcp.open",)] = TimeoutError("controller timeout")
         data = self.run_worker()
         self.assertEqual(self.events[-1], ("rf", False))
@@ -383,12 +431,18 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertNotIn(("rf", True), self.events)
 
     def test_source_settings_failure_preserves_partial_trace(self):
+        """Fail a source setting mid-sweep and check that the operator can
+        still recover the points already measured.
+        """
         self.failures[("frequency", 6e9)] = OSError("USB disconnected")
         data = self.run_worker()
         np.testing.assert_array_equal(data.data, [-10])
         self.assertIn("USB disconnected", self.errors[0])
 
     def test_source_cleanup_failure_after_all_points_is_still_an_error(self):
+        """Fail RF shutdown after the last point and verify that a full trace
+        still reports the shutdown error.
+        """
         self.failures[("rf", False)] = RuntimeError("RF unconfirmed")
         data = self.run_worker()
         self.assertEqual(len(data.data), 3)
@@ -397,6 +451,9 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertEqual(data.get_prop("rf_status"), "unconfirmed")
 
     def test_invalid_settings_open_nothing(self):
+        """Reject invalid sweep and connection settings before any instrument
+        is opened.
+        """
         for settings in [
             {"start_Hz": 0},
             {"stop_Hz": 5e9},

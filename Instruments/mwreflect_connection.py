@@ -25,6 +25,7 @@ def meter_identity(ip, port, address):
 
 
 def main():
+    """Report source and meter identity and return a process exit status."""
     # {{{ Reuse the GUI's active.ini configuration without creating a window.
     from Instruments.microwave_reflection_gui import (
         PROLOGIX_IP,
@@ -60,9 +61,25 @@ def main():
         traceback.print_exception(error)
 
     try:
-        identity = meter_identity(
-            PROLOGIX_IP, PROLOGIX_PORT, GIGATRONICS_ADDRESS
-        )
+        from Instruments.gpib_eth import prologix_connection, gpib_eth
+
+        # {{{ Query identity only. The Gigatronics constructor also selects
+        #     free-running measurements and dBm, so use its transport here.
+        #     Existing Prologix setup includes interface clear (++ifc).
+        with prologix_connection(PROLOGIX_IP, PROLOGIX_PORT) as controller:
+            with gpib_eth(controller, GIGATRONICS_ADDRESS) as meter:
+                meter.write("*IDN?")
+                identity = meter.readline()
+                fields = [x.strip().upper() for x in identity.split(",")]
+                if (
+                    len(fields) != 4
+                    or fields[0] not in ["GIGA-TRONICS", "GIGATRONICS"]
+                    or fields[1] != "8541C"
+                ):
+                    raise ValueError(
+                        f"Expected Gigatronics 8541C: {identity!r}"
+                    )
+        # }}}
         print(f"PASS meter: {identity}; connection closed.")
     except Exception as error:
         failed = True

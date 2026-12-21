@@ -10,6 +10,8 @@ import hid
 
 
 class MiniCircuitsSSG:
+    """Control one SSG-5N9G-RC and verify RF-off when releasing USB."""
+
     def __init__(self, timeout_ms=1000):
         """Open the only USB source; response timeout is in milliseconds."""
         if type(timeout_ms) is not int or not 0 < timeout_ms < 2**31:
@@ -85,9 +87,11 @@ class MiniCircuitsSSG:
             raise
 
     def __enter__(self):
+        """Return the open source for a block of instrument operations."""
         return self
 
     def __exit__(self, exception_type, exception_value, traceback):
+        """Close the source and preserve any original operation failure."""
         try:
             self.close()
         except Exception as error:
@@ -135,6 +139,7 @@ class MiniCircuitsSSG:
         # }}}
 
     def write(self, command, accepted=("1",)):
+        """Send a command and require one of its documented acknowledgments."""
         response = self.respond(command)
         if response not in accepted:
             raise RuntimeError(f"Source rejected {command!r}: {response!r}")
@@ -200,6 +205,8 @@ class MiniCircuitsSSG:
         """Disable RF and close USB, reporting any unconfirmed shutdown."""
         if self.connection is None:
             return
+        # {{{ Confirm RF off on a healthy session. On a faulted stream,
+        #     try a raw RF-off write and report that it could not be verified.
         try:
             if self._identified:
                 if self._faulted:
@@ -220,3 +227,4 @@ class MiniCircuitsSSG:
         finally:
             connection, self.connection = self.connection, None
             connection.close()
+        # }}}

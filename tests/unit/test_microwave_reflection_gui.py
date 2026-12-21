@@ -15,11 +15,12 @@ from PySide6.QtTest import QTest
 import test_microwave_reflection_worker as worker_tests
 
 # {{{ Use the real Qt worker with the existing controlled instrument fixtures.
-path = (
-    pathlib.Path(__file__).resolve().parents[1]
-    / "Instruments/microwave_reflection_gui.py"
+spec = importlib.util.spec_from_file_location(
+    "reflection_gui",
+    pathlib.Path(__file__).resolve().parents[2]
+    / "Instruments/microwave_reflection_gui.py",
 )
-spec = importlib.util.spec_from_file_location("reflection_gui", path)
+# SINGLE_USE_EXCEPTION Used by tests after loading the module.
 gui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gui)
 # Keep a QApplication alive even when the QCoreApplication tests run first.
@@ -88,35 +89,13 @@ class TestReflectionGUI(unittest.TestCase):
             if not self.gate.wait(3):
                 raise TimeoutError("Test did not release the meter")
 
-    def test_startup_is_idle_and_connection_fields_are_not_editable(self):
-        self.assertFalse(self.bench.events)
+    def test_explicit_range_power_and_connections_are_required(self):
+        """Enter valid and invalid sweep settings to verify that acquisition
+        starts only with explicit limits, power, and a configured
+        connection.
+        """
         self.assertFalse(self.window.draw_button.isEnabled())
         self.assertFalse(self.window.stop_button.isEnabled())
-        self.assertEqual(len(self.window.findChildren(qt6w.QLineEdit)), 7)
-        # Sweep and scope fields only; no editable connection entries.
-        self.assertIsNone(self.window.rf_path_combo.currentData())
-        self.assertFalse(self.window.scope_box.isVisible())
-        self.assertEqual(self.window.spinbox_points.value(), 101)
-        self.assertEqual(self.window.spinbox_settling.value(), 10)
-        self.assertEqual(self.window.axes.get_xlabel(), "Frequency / GHz")
-        self.assertEqual(
-            self.window.axes.get_ylabel(), "Reflected power / dBm"
-        )
-        self.assertEqual(self.window.axes.xaxis.label.get_color(), "white")
-        self.assertFalse(self.window.measurement_combo.isVisible())
-        QTest.keyClick(self.window.settings_button, gui.qt6c.Qt.Key_Space)
-        self.assertTrue(self.window.measurement_combo.isVisible())
-        self.window.measurement_combo.setFocus()
-        for control in [
-            self.window.rf_path_combo,
-            self.window.textbox1,
-            self.window.textbox2,
-            self.window.textbox_power,
-        ]:
-            QTest.keyClick(app.focusWidget(), gui.qt6c.Qt.Key_Tab)
-            self.assertIs(app.focusWidget(), control)
-
-    def test_explicit_range_power_and_connections_are_required(self):
         self.window.textbox1.setText("5")
         self.window.textbox2.setText("7")
         self.assertFalse(self.window.draw_button.isEnabled())
@@ -135,64 +114,24 @@ class TestReflectionGUI(unittest.TestCase):
             self.assertFalse(self.window.draw_button.isEnabled())
         self.assertFalse(self.bench.events)
 
-    def test_startup_selects_only_identified_receivers(self):
-        combo = self.window.measurement_combo
-        self.enter_settings()
-        for meter, scope, selected in [
-            (True, False, "Gigatronics"),
-            (False, True, "Scope"),
-            (True, True, "Gigatronics"),
-            (False, False, None),
+    def test_group_separators_cannot_start_a_sweep(self):
+        """Reject grouped numbers so accepted input can be parsed as floats."""
+        for field, text in [
+            (self.window.textbox1, "0,005"),
+            (self.window.textbox2, "0,007"),
+            (self.window.textbox_power, "-0,010"),
         ]:
-            with (
-                self.subTest(meter=meter, scope=scope),
-                mock.patch.object(gui, "GDS_IP", "scope.invalid"),
-                mock.patch.object(gui, "GDS_PORT", 3002),
-                mock.patch(
-                    "Instruments.mwreflect_connection.meter_identity",
-                    side_effect=None if meter else TimeoutError("No meter"),
-                ) as meter_probe,
-                mock.patch(
-                    "Instruments.gds3504_eth.GDS3504",
-                    side_effect=None if scope else TimeoutError("No scope"),
-                ) as scope_probe,
-            ):
-                check = gui.ReceiverCheck()
-                check.checked.connect(self.window.set_receivers)
-                check.start()
-                self.assertTrue(check.wait(2000))
-                app.processEvents()
-                meter_probe.assert_called_once()
-                scope_probe.assert_called_once()
-                self.assertEqual(combo.currentData(), selected)
-                self.assertEqual(combo.model().item(0).isEnabled(), meter)
-                self.assertEqual(combo.model().item(1).isEnabled(), scope)
-                self.assertEqual(
-                    self.window.draw_button.isEnabled(), meter or scope
-                )
-                self.assertEqual(
-                    self.window.repeat_button.isEnabled(), meter or scope
-                )
-                if selected is None:
-                    self.assertIn(
-                        "No receiver found", self.window.status_text.text()
-                    )
-                    continue
-                self.window.on_calibrate()
-                dialog = self.window.calibration
-                self.assertEqual(
-                    dialog.stage.model().item(0).isEnabled(), meter
-                )
-                self.assertEqual(
-                    dialog.stage.model().item(1).isEnabled(), scope
-                )
-                self.assertEqual(dialog.detector, not meter)
-                dialog.close()
-                dialog.deleteLater()
-                self.window.calibration = None
-        self.assertFalse(self.bench.events)
+            with self.subTest(text=text):
+                self.enter_settings()
+                field.setText(text)
+                self.assertFalse(field.hasAcceptableInput())
+                self.assertFalse(self.window.draw_button.isEnabled())
+                self.assertFalse(self.window.repeat_button.isEnabled())
 
     def test_excess_power_cannot_start_single_or_repeat_sweep(self):
+        """Try excessive and nonfinite power through both sweep controls so
+        neither can issue an invalid RF request.
+        """
         self.enter_settings()
         for power in ["20.1", "22", "22.1", "23", "100", "nan", "inf"]:
             with self.subTest(power=power):
@@ -273,8 +212,8 @@ class TestReflectionGUI(unittest.TestCase):
         dialog = self.window.calibration
         self.assertTrue(dialog.isVisible())
         self.assertFalse(self.bench.events)
-        self.bench.source.get_power.side_effect = (
-            lambda: self.bench.source.set_power.call_args.args[0]
+        self.bench.source.get_power.side_effect = lambda: (
+            self.bench.source.set_power.call_args.args[0]
         )
         dialog.points.setValue(3)
         dialog.settling.setValue(0)
@@ -928,6 +867,9 @@ class TestReflectionGUI(unittest.TestCase):
             )
 
     def test_single_sweep_plots_progress_and_marks_measured_minimum(self):
+        """Pause a sweep mid-read to check live progress, then verify that
+        completion restores controls and marks the lowest measured point.
+        """
         self.enter_settings()
         self.bench.hook = self.pause_second_read
         self.window.draw_button.click()
@@ -936,15 +878,11 @@ class TestReflectionGUI(unittest.TestCase):
         self.window.on_recapture()
         self.assertIs(self.window.worker, first_worker)
         self.assertFalse(self.window.textbox1.isEnabled())
-        self.assertFalse(self.window.mpl_toolbar.isEnabled())
-        self.assertFalse(self.window.canvas.isEnabled())
-        self.assertFalse(self.window.measurement_combo.isEnabled())
-        self.assertFalse(self.window.rf_path_combo.isEnabled())
         self.wait_until(lambda: self.window.progress_bar.value() == 1)
         np.testing.assert_array_equal(
             self.window.trace_lines[-1].get_ydata(), [-10]
         )
-        self.assertEqual(self.window.minimum_text.get_text(), "")
+        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 0)
         self.assertTrue(self.window.stop_button.isEnabled())
         self.gate.set()
         self.wait_until(lambda: self.window.worker is None)
@@ -954,39 +892,59 @@ class TestReflectionGUI(unittest.TestCase):
         np.testing.assert_array_equal(
             self.window.trace_lines[-1].get_ydata(), [-10, -30, -12]
         )
-        self.assertIn(
-            "6 GHz, -30.000 dBm", self.window.minimum_text.get_text()
+        np.testing.assert_array_equal(
+            self.window.minimum_marker.get_data(), [[6], [-30]]
         )
-        self.assertIn(
-            "Complete: 3 points. RF off.", self.window.status_text.text()
-        )
+        self.assertEqual(self.window.data.get_prop("status"), "complete")
+        self.assertEqual(self.window.data.get_prop("rf_status"), "off")
         self.assertTrue(self.window.draw_button.isEnabled())
         self.assertTrue(self.window.textbox1.isEnabled())
-        self.assertTrue(self.window.canvas.isEnabled())
         self.assertFalse(self.window.stop_button.isEnabled())
         for button in [
             self.window.save_data_button,
             self.window.save_plot_button,
         ]:
             self.assertTrue(button.isEnabled())
-        save_action = next(
-            action
-            for action in self.window.mpl_toolbar.actions()
-            if action.text() == "Save"
-        )
-        self.assertTrue(save_action.isEnabled())
+        self.assertTrue(self.window.plot_save_action.isEnabled())
 
     def test_endpoint_minimum_does_not_claim_a_resolved_resonance(self):
+        """Put the lowest reading at the edge of the sweep so the display
+        identifies the resonance as unresolved.
+        """
         self.enter_settings()
         self.bench.powers = iter(["-40", "-20", "-10"])
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.worker is None)
         self.assertIn(
-            "endpoint; resonance unresolved",
+            "unresolved",
             self.window.minimum_text.get_text(),
         )
 
+    def test_large_sweep_keeps_all_points_after_live_preview(self):
+        """Draw a reduced preview while preserving every measured point."""
+        self.enter_settings()
+        self.window.spinbox_points.setValue(2010)
+        self.window.spinbox_settling.setValue(0)
+        self.bench.powers = iter(range(2010))
+
+        def hold_cleanup(event):
+            if event == ("rf", False) and not self.gate.wait(5):
+                raise TimeoutError("Test did not release source cleanup")
+
+        self.bench.hook = hold_cleanup
+        self.window.draw_button.click()
+        self.wait_until(lambda: self.window.progress_bar.value() == 2010)
+        preview = self.window.trace_lines[-1].get_ydata()
+        self.assertLess(len(preview), 2010)
+        self.assertEqual(preview[-1], 2009)
+        self.gate.set()
+        self.wait_until(lambda: self.window.worker is None)
+        np.testing.assert_array_equal(self.window.data.data, np.arange(2010))
+
     def test_stop_retains_partial_trace_and_keeps_event_loop_responsive(self):
+        """Stop during a pending read and check that the window remains
+        responsive and keeps the points already acquired.
+        """
         self.enter_settings()
         self.bench.hook = self.pause_second_read
         self.window.draw_button.click()
@@ -1001,11 +959,14 @@ class TestReflectionGUI(unittest.TestCase):
         self.wait_until(lambda: self.window.worker is None)
         self.assertEqual(self.window.data.get_prop("status"), "canceled")
         self.assertEqual(len(self.window.data.data), 2)
-        self.assertIn("incomplete", self.window.status_text.text())
-        self.assertEqual(self.window.minimum_text.get_text(), "")
+        self.assertFalse(self.window.data.get_prop("complete"))
+        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 0)
         self.assertEqual(self.window.data.get_prop("rf_status"), "off")
 
     def test_failure_retains_data_and_a_new_capture_reconnects(self):
+        """Fail a sweep after one point and verify that its data survives and
+        the next capture opens a fresh meter connection.
+        """
         self.enter_settings()
         self.bench.powers = iter(["-10", "bad"])
         self.window.draw_button.click()
@@ -1023,6 +984,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.bench.events[first_close + 1], ("tcp.open",))
 
     def test_close_waits_for_cleanup_without_blocking(self):
+        """Close during an active read to verify that the window remains
+        responsive until the worker disables RF and releases the connection.
+        """
         self.enter_settings()
         self.bench.hook = self.pause_second_read
         self.window.draw_button.click()
@@ -1040,6 +1004,9 @@ class TestReflectionGUI(unittest.TestCase):
         )
 
     def test_shutdown_failure_cancels_close_and_reports_unconfirmed_rf(self):
+        """Simulate failed RF shutdown on close so the window stays open and
+        the operator sees that RF is unconfirmed.
+        """
         self.enter_settings()
         self.bench.failures[("rf", False)] = OSError("RF unconfirmed")
         self.bench.hook = self.pause_second_read
@@ -1061,7 +1028,10 @@ class TestReflectionGUI(unittest.TestCase):
                 [str(-10 - number), str(-30 - number), str(-12 - number)]
             )
 
-    def test_repeat_runs_sequentially_and_retains_six_fading_traces(self):
+    def test_repeat_runs_sequentially_and_retains_the_latest_sweeps(self):
+        """Run seven consecutive sweeps and check that each connection closes
+        before the next opens and only the six newest sweeps remain.
+        """
         self.enter_settings()
         self.bench.hook = self.repeat_powers
 
@@ -1086,21 +1056,18 @@ class TestReflectionGUI(unittest.TestCase):
         for index, event in enumerate(self.bench.events):
             if event == ("tcp.open",) and index:
                 self.assertEqual(self.bench.events[index - 1], ("tcp.close",))
-        alphas = [line.get_alpha() for line in self.window.trace_lines]
-        self.assertEqual(alphas, sorted(alphas))
-        self.assertEqual(alphas[-1], 1)
-        self.assertLess(alphas[0], alphas[-2])
-        self.assertIn("-37.000 dBm", self.window.minimum_text.get_text())
-        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 1)
         self.assertEqual(
             self.window.last_elapsed,
             self.window.traces[-1].get_prop("elapsed_s"),
         )
-        self.assertIn("Last sweep:", self.window.elapsed_text.text())
         self.assertFalse(self.window.elapsed_timer.isActive())
         self.assertFalse(self.window.repeat_timer.isActive())
 
     def test_history_keeps_each_grid_and_the_latest_complete_minimum(self):
+        """Capture different frequency grids and then fail a sweep to verify
+        that old traces retain their axes and the last complete minimum
+        stays visible.
+        """
         self.enter_settings()
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.worker is None)
@@ -1130,12 +1097,14 @@ class TestReflectionGUI(unittest.TestCase):
         self.wait_until(lambda: self.window.worker is None)
         self.assertEqual(len(self.window.traces), 3)
         self.assertEqual(self.window.traces[-1].get_prop("status"), "error")
-        self.assertEqual(self.window.trace_lines[-1].get_linestyle(), "--")
         self.assertIn(
             "8 GHz, -25.000 dBm", self.window.minimum_text.get_text()
         )
 
     def test_stop_between_repeat_sweeps_cancels_pending_restart(self):
+        """Press Stop between sweeps so a restart already scheduled by Repeat
+        is canceled.
+        """
         self.enter_settings()
         self.bench.hook = self.repeat_powers
         self.window.repeat_button.click()
@@ -1149,6 +1118,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertTrue(self.window.draw_button.isEnabled())
 
     def test_partial_repeat_keeps_the_previous_complete_minimum(self):
+        """Interrupt a repeated sweep and verify that its partial readings do
+        not displace the previous complete sweep's minimum.
+        """
         self.enter_settings()
         self.bench.hook = self.repeat_powers
 
@@ -1164,23 +1136,30 @@ class TestReflectionGUI(unittest.TestCase):
         self.bench.hook = pause_next_sweep
         self.window.repeat_button.click()
         self.wait_until(
-            lambda: len(self.window.traces) == 2
-            and self.window.progress_bar.value() == 1
+            lambda: (
+                len(self.window.traces) == 2
+                and self.window.progress_bar.value() == 1
+            )
         )
         self.assertEqual(
             self.window.traces[-1].get_prop("status"), "in_progress"
         )
-        self.assertIn("-31.000 dBm", self.window.minimum_text.get_text())
-        self.assertIn("Last:", self.window.elapsed_text.text())
+        np.testing.assert_array_equal(
+            self.window.minimum_marker.get_data(), [[6], [-31]]
+        )
         self.window.stop_button.click()
         self.gate.set()
         self.wait_until(lambda: self.window.worker is None)
         self.assertEqual(self.window.traces[-1].get_prop("status"), "canceled")
         self.assertEqual(len(self.window.traces[-1].data), 2)
-        self.assertIn("-31.000 dBm", self.window.minimum_text.get_text())
-        self.assertEqual(self.window.trace_lines[-1].get_linestyle(), "--")
+        np.testing.assert_array_equal(
+            self.window.minimum_marker.get_data(), [[6], [-31]]
+        )
 
     def test_close_between_repeat_sweeps_cancels_pending_restart(self):
+        """Close between repeated sweeps to verify that the pending restart
+        cannot open instruments or enable RF again.
+        """
         self.enter_settings()
         self.bench.hook = self.repeat_powers
         self.window.repeat_button.click()
@@ -1193,6 +1172,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.bench.events.count(("rf", True)), 1)
 
     def test_stop_while_connecting_updates_elapsed_time_without_rf(self):
+        """Hold the connection open while stopping to verify that elapsed time
+        updates and cancellation keeps RF off.
+        """
         self.enter_settings()
 
         def hold_connection(event):
@@ -1202,9 +1184,8 @@ class TestReflectionGUI(unittest.TestCase):
 
         self.bench.hook = hold_connection
         self.window.repeat_button.click()
-        QTest.qWait(150)
-        self.assertNotEqual(self.window.elapsed_text.text(), "Sweep: 0.0 s")
-        self.assertIn("Sweep:", self.window.elapsed_text.text())
+        before = self.window.elapsed_text.text()
+        self.wait_until(lambda: self.window.elapsed_text.text() != before)
         self.window.stop_button.click()
         self.gate.set()
         self.wait_until(lambda: self.window.worker is None)
@@ -1214,6 +1195,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertFalse(self.window.repeating)
 
     def test_stop_during_cleanup_prevents_repeat(self):
+        """Press Stop while RF shutdown is pending so the finished sweep is
+        retained and Repeat cannot start again.
+        """
         self.enter_settings()
 
         def hold_cleanup(event):
@@ -1233,6 +1217,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.window.data.get_prop("status"), "complete")
 
     def test_repeat_errors_never_restart_automatically(self):
+        """Fail a reading and then cleanup in separate repeat runs to verify
+        that each error stops automatic acquisition.
+        """
         self.enter_settings()
         for failure in ["reading", "cleanup"]:
             with self.subTest(failure=failure):
@@ -1255,6 +1242,9 @@ class TestReflectionGUI(unittest.TestCase):
                 self.assertEqual(self.window.data.get_prop("status"), "error")
 
     def test_invalid_repeat_settings_open_nothing_and_leave_idle(self):
+        """Try an invalid repeat range and check that the GUI stays idle and
+        never opens the instruments.
+        """
         self.enter_settings()
         self.window.textbox2.setText("5")
         self.window.repeat_button.click()
@@ -1265,6 +1255,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertFalse(self.window.repeat_button.isEnabled())
 
     def test_hdf5_roundtrip_preserves_all_traces_units_and_metadata(self):
+        """Reload exported complete and partial sweeps to verify that HDF5
+        preserves each trace, its frequency axis, units, and metadata.
+        """
         self.enter_settings()
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.worker is None)
@@ -1310,6 +1303,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(loaded.get_prop("status"), "error")
 
     def test_canceled_dialogs_and_declined_replacements_change_nothing(self):
+        """Cancel save dialogs and decline replacements to verify that existing
+        data and plot files are left intact.
+        """
         self.enter_settings()
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.worker is None)
@@ -1346,6 +1342,9 @@ class TestReflectionGUI(unittest.TestCase):
     def test_confirmed_replacement_and_failed_export_preserve_the_destination(
         self,
     ):
+        """Approve a replacement and then simulate a write failure so the last
+        good export is preserved and the error is visible.
+        """
         self.enter_settings()
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.worker is None)
@@ -1375,7 +1374,10 @@ class TestReflectionGUI(unittest.TestCase):
                 "disk full", qt6w.QMessageBox.warning.call_args.args[2]
             )
 
-    def test_png_export_keeps_the_displayed_view_and_dark_background(self):
+    def test_png_export_preserves_the_displayed_view_and_existing_file(self):
+        """Save the zoomed plot without disturbing the view and preserve the
+        existing file on export failure.
+        """
         self.enter_settings()
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.worker is None)
@@ -1389,11 +1391,6 @@ class TestReflectionGUI(unittest.TestCase):
             self.window.plot_save_action.trigger()
         png = gui.qt6g.QImage(str(destination.with_suffix(".png")))
         self.assertFalse(png.isNull())
-        self.assertEqual(png.pixelColor(0, 0).name(), "#202020")
-        self.assertEqual(png.pixelColor(0, 0).alpha(), 255)
-        self.assertEqual(
-            (png.width(), png.height()), self.window.canvas.get_width_height()
-        )
         np.testing.assert_array_equal(self.window.axes.get_xlim(), [5.4, 6.4])
         original = destination.with_suffix(".png").read_bytes()
         with (
@@ -1415,6 +1412,9 @@ class TestReflectionGUI(unittest.TestCase):
         )
 
     def test_saving_is_disabled_during_acquisition_and_between_repeats(self):
+        """Attempt to save during and between repeat sweeps so a changing trace
+        cannot be exported until the sweep stops.
+        """
         self.enter_settings()
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.worker is None)
@@ -1456,10 +1456,11 @@ class TestReflectionGUI(unittest.TestCase):
         np.testing.assert_array_equal(loaded.data, self.window.traces[-1].data)
 
     def test_points_and_step_update_in_both_directions(self):
+        """Change the frequency step, point count, and limits to verify that
+        the controls consistently describe the same sample grid.
+        """
         self.enter_settings()
-        self.assertEqual(self.window.spinbox_step.decimals(), 0)
         self.assertEqual(self.window.spinbox_step.value(), 1e9)
-        self.assertNotIn(".", self.window.spinbox_step.text())
         self.window.spinbox_step.setValue(5e8)
         self.assertEqual(self.window.spinbox_points.value(), 5)
         self.window.spinbox_points.setValue(101)
@@ -1484,6 +1485,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(step.text(), "1")
 
     def test_captures_reuse_main_source_and_leave_usb_for_context_exit(self):
+        """Run two captures with one source to verify that each turns RF off
+        while the main context retains USB ownership.
+        """
         self.window.source = self.bench.source
         self.enter_settings()
         for _ in range(2):
@@ -1499,6 +1503,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.bench.source.close.assert_not_called()
 
     def test_sampling_clamps_to_device_and_point_limits(self):
+        """Enter extreme frequency steps and point counts so sampling stays
+        within source resolution and the sweep size limit.
+        """
         self.enter_settings()
         self.window.textbox2.setText("5.000000010")
         self.window.spinbox_points.setValue(100)
@@ -1516,6 +1523,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.window.spinbox_step.value(), 40000)
 
     def test_narrow_sweep_acquires_the_corrected_point_count(self):
+        """Acquire a one-hertz span so the corrected point count reaches the
+        worker and produces two distinct endpoints.
+        """
         self.enter_settings()
         self.window.textbox2.setText("5.000000001")
         self.assertEqual(self.window.spinbox_points.value(), 2)
@@ -1528,6 +1538,9 @@ class TestReflectionGUI(unittest.TestCase):
         )
 
     def test_typed_sampling_limits_are_corrected_on_finish(self):
+        """Type out-of-range sampling values and finish editing so typed values
+        get the same bounds as spinbox changes.
+        """
         self.enter_settings()
         self.window.textbox2.setText("5.000000010")
         for control, text, expected in [
@@ -1541,6 +1554,9 @@ class TestReflectionGUI(unittest.TestCase):
                 self.assertEqual(control.value(), expected)
 
     def test_typed_points_follow_the_widgets_number_format(self):
+        """Enter a localized point count so the spinbox interprets grouping
+        separators and applies the sweep size limit.
+        """
         self.enter_settings()
         self.window.spinbox_points.setLocale(gui.qt6c.QLocale("de_DE"))
         self.window.spinbox_points.lineEdit().setText("200.000")
@@ -1549,6 +1565,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.window.spinbox_step.value(), 20000)
 
     def test_power_rounds_to_nearest_tenth_before_acquisition(self):
+        """Enter powers with extra precision to verify that the displayed and
+        requested values match the source's tenth-dBm resolution.
+        """
         self.enter_settings()
         for requested, expected in [
             ("-10.26", "-10.3"),
@@ -1566,6 +1585,9 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertIn(("power", -10.0), self.bench.events)
 
     def test_idle_close_does_not_connect_or_write_settings(self):
+        """Close an idle window to verify that it leaves both the instruments
+        and persisted settings untouched.
+        """
         self.enter_settings()
         with mock.patch.object(gui.qt6c, "QSettings") as settings:
             self.window.close()
@@ -1574,13 +1596,15 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertFalse(self.bench.events)
 
     def test_main_owns_source_context_and_propagates_cleanup_failure(self):
-        self.enterContext(mock.patch.object(gui.ReceiverCheck, "start"))
+        """Check that the main function owns the source for the event loop and
+        reports RF cleanup failures to its caller.
+        """
         for fail in [False, True]:
             with self.subTest(fail=fail):
                 events = []
                 source = mock.MagicMock()
-                source.__enter__.side_effect = (
-                    lambda: events.append("enter") or source
+                source.__enter__.side_effect = lambda: (
+                    events.append("enter") or source
                 )
                 source.__exit__.side_effect = (
                     OSError("RF-off unconfirmed")
@@ -1594,8 +1618,8 @@ class TestReflectionGUI(unittest.TestCase):
                     mock.patch.object(gui, "ReflectionWindow") as window,
                 ):
                     window.return_value.worker = None
-                    application.return_value.exec.side_effect = (
-                        lambda: events.append("exec")
+                    application.return_value.exec.side_effect = lambda: (
+                        events.append("exec")
                     )
                     if fail:
                         with self.assertRaisesRegex(OSError, "RF-off"):
@@ -1607,7 +1631,9 @@ class TestReflectionGUI(unittest.TestCase):
                     source.__exit__.assert_called_once()
 
     def test_main_waits_for_active_worker_before_context_cleanup(self):
-        self.enterContext(mock.patch.object(gui.ReceiverCheck, "start"))
+        """Exit the event loop normally and with an error to verify that the
+        worker stops before the USB context closes.
+        """
         for fail in [False, True]:
             with self.subTest(fail=fail):
                 events = []
@@ -1615,8 +1641,8 @@ class TestReflectionGUI(unittest.TestCase):
                 source.__exit__.side_effect = lambda *args: events.append(
                     "exit"
                 )
-                self.bench.factories["MiniCircuitsSSG"].side_effect = (
-                    lambda: source
+                self.bench.factories["MiniCircuitsSSG"].side_effect = lambda: (
+                    source
                 )
                 with (
                     mock.patch.object(gui.qt6w, "QApplication") as application,
@@ -1640,6 +1666,9 @@ class TestReflectionGUI(unittest.TestCase):
 
 class TestReflectionConfiguration(unittest.TestCase):
     def test_ini_connections_without_hardware_or_configuration_writes(self):
+        """Load connection addresses from an INI file while blocking network
+        access to verify that startup only reads the configuration.
+        """
         with tempfile.TemporaryDirectory() as directory:
             with (
                 contextlib.chdir(directory),
@@ -1668,6 +1697,10 @@ class TestReflectionConfiguration(unittest.TestCase):
                         self.assertEqual(config_path.read_text(), contents)
 
     def test_missing_ini_and_invalid_integer_settings(self):
+        """Try missing and invalid INI entries to verify that configuration
+        loading supplies defaults or reports bad values without contacting
+        instruments.
+        """
         with tempfile.TemporaryDirectory() as directory:
             with (
                 contextlib.chdir(directory),

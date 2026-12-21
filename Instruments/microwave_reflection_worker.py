@@ -45,7 +45,8 @@ def validate_sweep(start_Hz, stop_Hz, power_dBm, rf_path, measurement):
 class ReflectionWorker(qt6c.QThread):
     """Create once per sweep; call stop() from the GUI to cancel.
 
-    progress emits an independent nddata snapshot and the requested count.
+    progress emits new points as an independent nddata batch and the running
+    point count. The first and last points are published immediately.
     result emits the final (possibly empty or incomplete) trace, after
     cleanup. It emits None only if trace allocation fails. failed includes
     acquisition and cleanup errors. Wait for QThread.finished before
@@ -85,6 +86,7 @@ class ReflectionWorker(qt6c.QThread):
         settling_ms=10.0,
         parent=None,
     ):
+        """Validate sweep settings and build the frequency grid."""
         super().__init__(parent)
         self.source = source
         validate_sweep(start_Hz, stop_Hz, power_dBm, rf_path, measurement)
@@ -108,92 +110,9 @@ class ReflectionWorker(qt6c.QThread):
             "points": points,
             "settling_ms": float(settling_ms),
             "frequency_resolution_Hz": 1.0,
+            "meter_trigger": "TR2",
+            "meter_averaging": "auto",
         }
-        if measurement == "Scope":
-            if (
-                not gds_ip
-                or type(gds_port) is not int
-                or not 1 <= gds_port <= 65535
-            ):
-                raise ValueError("Configure gds_ip and gds_port in active.ini")
-            if channel not in (1, 2, 3, 4) or polarity not in (-1, 1):
-                raise ValueError("Invalid scope channel or detector polarity")
-            if not (
-                0.002 <= volts_per_div <= 5
-                and np.isfinite(offset_V)
-                and 1 <= observation_ms <= 1000
-            ):
-                raise ValueError(
-                    "Invalid scope scale, offset, or observation time"
-                )
-            self.settings.update(
-                gds_ip=gds_ip,
-                gds_port=gds_port,
-                channel=channel,
-                volts_per_div=volts_per_div,
-                offset_V=offset_V,
-                observation_ms=observation_ms,
-                detector_polarity=polarity,
-                detector_model="HP 423A",
-                impedance_ohm=1000000,
-                coupling="DC",
-                probe_ratio=1,
-                bandwidth_Hz=20000000,
-                acquisition_mode="sample",
-                invert=False,
-            )
-        else:
-            if not prologix_ip or type(gpib_address) is not int:
-                raise ValueError("Configure the Prologix IP and GPIB address")
-            if not 0 <= gpib_address <= 30:
-                raise ValueError("GPIB address must be between 0 and 30")
-            if (
-                type(prologix_port) is not int
-                or not 1 <= prologix_port <= 65535
-            ):
-                raise ValueError("Invalid Prologix TCP port")
-            self.settings.update(
-                prologix_ip=prologix_ip,
-                prologix_port=prologix_port,
-                gpib_address=gpib_address,
-                sensor_model_configured="80401A",
-                meter_trigger="TR2",
-                meter_averaging="auto",
-                gpib_read_timeout_ms=3000,
-            )
-        self.curve = curve
-        if curve is not None:
-            if (
-                measurement != "Scope"
-                or self.calibration
-                or not curve.file_sha256
-                or detector_id != curve.detector_id
-            ):
-                raise ValueError(
-                    "Confirm the detector on the saved calibration."
-                )
-            expected = curve.raw[1].get_prop("acq_params")
-            if any(
-                self.settings[k] != expected[k]
-                for k in (
-                    "channel",
-                    "volts_per_div",
-                    "offset_V",
-                    "observation_ms",
-                    "detector_polarity",
-                    "impedance_ohm",
-                    "coupling",
-                    "probe_ratio",
-                    "bandwidth_Hz",
-                    "acquisition_mode",
-                    "invert",
-                )
-            ):
-                raise ValueError("Scope settings differ from the calibration.")
-            self.settings.update(
-                calibration_sha256=curve.file_sha256, detector_id=detector_id
-            )
-        self.powers = [power_dBm]
         self.cancel = Event()
 
     def stop(self):
@@ -203,7 +122,7 @@ class ReflectionWorker(qt6c.QThread):
     def check_meter(self, meter, command=None):
         """Reject command, execution, and measurement errors (ESR bits 3–5)."""
         meter.write("*ESR?")
-        response = meter.readline(complete=True)
+        response = meter.readline()
         if re.fullmatch("[0-9]{3}", response) is None:
             raise ValueError(f"Malformed meter status: {response!r}")
         status = int(response)
@@ -226,8 +145,8 @@ class ReflectionWorker(qt6c.QThread):
         return value
 
     def run(self):
-        source = meter = scope = connection = data = None
-        scope_mode = self.settings["measurement"] == "Scope"
+        """Acquire one sweep and publish its final trace after RF cleanup."""
+        source = meter = connection = data = None
         count = 0
         errors = []
         rf_status = "not_connected"
@@ -279,6 +198,11 @@ class ReflectionWorker(qt6c.QThread):
             if self.cancel.is_set():
                 return
 
+            # {{{ Open the controller and identify the bench meter before
+            #     changing source settings or enabling RF.
+            from Instruments.gpib_eth import prologix_connection
+            from Instruments.gigatronics import gigatronics
+
             source = self.source
             rf_status = "off"
             data.set_prop(
@@ -291,79 +215,50 @@ class ReflectionWorker(qt6c.QThread):
             )
             if self.cancel.is_set():
                 return
-            # {{{ Verify the selected measuring instrument before enabling RF.
-            if scope_mode:
-                from Instruments.gds3504_eth import GDS3504
-
-                scope = GDS3504(
-                    self.settings["gds_ip"],
-                    self.settings["gds_port"],
-                    self.settings["channel"],
-                )
-                data.set_prop("scope_identification", scope.identification)
-                if self.curve is not None:
-                    identity = self.curve.raw[1].get_prop(
-                        "scope_identification"
-                    )
-                    saved = [x.strip() for x in identity.split(",")]
-                    actual = [
-                        x.strip() for x in scope.identification.split(",")
-                    ]
-                    if (
-                        len(saved) < 3
-                        or not saved[2]
-                        or saved[:3] != actual[:3]
-                        or scope.channel != self.settings["channel"]
-                    ):
-                        raise ValueError(
-                            "Scope identity or channel differs "
-                            "from calibration."
-                        )
-                scope.configure(
-                    self.settings["volts_per_div"],
-                    self.settings["offset_V"],
-                    self.settings["observation_ms"] / 10000,
-                )
-            else:
-                from Instruments.gpib_eth import prologix_connection
-                from Instruments.gigatronics import gigatronics
-
-                connection = prologix_connection(
-                    self.settings["prologix_ip"],
-                    self.settings["prologix_port"],
-                    timeout=5,
-                )
-                connection.socket.sendall(b"++read_tmo_ms 3000\r")
-                meter = gigatronics(connection, self.settings["gpib_address"])
-                meter.write("TR0")
-                meter.write("*IDN?")
-                identification = meter.readline(complete=True)
-                fields = identification.split(",")
-                if len(fields) != 4 or fields[:2] != ["GIGA-TRONICS", "8541C"]:
-                    raise ValueError(
-                        f"Expected an 8541C, got {identification!r}"
-                    )
-                data.set_prop("meter_identification", identification)
-                # Firmware 4.12 selects sensor A with AP.
-                for command in [
-                    "AP",
-                    "CW A",
-                    "LG",
-                    "RL0",
-                    "AE OF0",
-                    "AE FA",
-                ]:
-                    if self.cancel.is_set():
-                        return
-                    meter.write(command)
-                    self.check_meter(meter, command)
-            if self.cancel.is_set():
-                return
+            connection = prologix_connection(
+                self.settings["prologix_ip"],
+                self.settings["prologix_port"],
+            )
+            meter = gigatronics(connection, self.settings["gpib_address"])
+            meter.write("TR0")
+            meter.write("*IDN?")
+            identification = meter.readline()
+            fields = identification.split(",")
+            if len(fields) != 4 or fields[:2] != ["GIGA-TRONICS", "8541C"]:
+                raise ValueError(f"Expected an 8541C, got {identification!r}")
+            data.set_prop("meter_identification", identification)
             # }}}
 
-            for level, index in np.ndindex(
-                len(self.powers), len(self.frequencies)
+            # {{{ Select raw CW sensor A power with a fresh automatic average.
+            #     The 8541C firmware 4.12 rejects CH 1 EN; AP selects sensor A.
+            for command in [
+                "AP",
+                "CW A",
+                "LG",
+                "RL0",
+                "AE OF0",
+                "AE FA",
+            ]:
+                if self.cancel.is_set():
+                    return
+                meter.write(command)
+                self.check_meter(meter, command)
+            source.power = self.settings["power_dBm"]
+            data.set_prop("source_power_readback_dBm", source.power)
+            if not np.isclose(
+                data.get_prop("source_power_readback_dBm"),
+                self.settings["power_dBm"],
+                atol=0.05,
+                rtol=0,
             ):
+                raise ValueError("Source power readback differs from request")
+            # }}}
+
+            # {{{ Update the source and sensor correction before each trigger.
+            #     Commit a point only after both the reading and status pass.
+            published = 0
+            last_progress = monotonic()
+            for index, frequency in enumerate(self.frequencies):
                 if self.cancel.is_set():
                     break
                 if index == 0:
@@ -394,100 +289,24 @@ class ReflectionWorker(qt6c.QThread):
                     source.rf = True
                 if self.cancel.wait(self.settings["settling_ms"] / 1000):
                     break
-                for repeat in range(3 if self.calibration else 1):
-                    if self.cancel.is_set():
-                        break
-                    if scope is not None:
-                        # Capture a fresh waveform after settling.
-                        trace = scope.waveform()
-                        if trace.get_prop("clipped"):
-                            scale = self.settings["volts_per_div"]
-                            raise ValueError(
-                                f"CH{self.settings['channel']} waveform "
-                                f"clipped at {frequency / 1e9:.9g} GHz "
-                                f"({scale:g} V/div). "
-                                + (
-                                    "Use a lower source power within the "
-                                    "calibration range, or recalibrate with "
-                                    "a larger V/div."
-                                    if self.curve is not None
-                                    else "In Settings → Oscilloscope, "
-                                    "increase Voltage scale (V/div) or "
-                                    "adjust Vertical offset to center the "
-                                    "trace, then retry."
-                                )
-                            )
-                        header = trace.get_prop("waveform_header")
-                        for field, requested, unit in (
-                            (
-                                "Horizontal Scale",
-                                self.settings["observation_ms"] / 10000,
-                                "s/div",
-                            ),
-                            (
-                                "Vertical Scale",
-                                self.settings["volts_per_div"],
-                                "V/div",
-                            ),
-                            (
-                                "Vertical Position",
-                                self.settings["offset_V"],
-                                "V",
-                            ),
-                        ):
-                            actual = float(header[field])
-                            if not np.isclose(
-                                actual, requested, rtol=1e-4, atol=1e-9
-                            ):
-                                raise ValueError(
-                                    f"{field} at {frequency / 1e9:.9g} GHz: "
-                                    f"requested {requested:g} {unit}, scope "
-                                    f"reported {actual:g} {unit}. Check the "
-                                    "timebase, voltage scale, and offset on "
-                                    "the scope. Retry without changing the "
-                                    "front panel during acquisition."
-                                )
-                        # {{{ The scope can return more than ten divisions
-                        #     of memory. Average the centered time window.
-                        interval_ms = 1000 * float(header["Sampling Period"])
-                        observation_ms = self.settings["observation_ms"]
-                        samples = round(observation_ms / interval_ms)
-                        if not 1 <= samples <= len(trace.data):
-                            raise ValueError(
-                                f"Cannot average {observation_ms:g} ms at "
-                                f"{frequency / 1e9:.9g} GHz: received "
-                                f"{len(trace.data)} samples spaced "
-                                f"{interval_ms:g} ms apart. Check the scope "
-                                "timebase and record length, then retry."
-                            )
-                        start = (len(trace.data) - samples) // 2
-                        value = (
-                            1000 * trace.data[start : start + samples].mean()
-                        )
-                        # }}}
-                        if not np.isfinite(value):
-                            raise ValueError(
-                                "Invalid detector voltage. Check the selected "
-                                "scope channel for a stable DC trace."
-                            )
-                    else:
-                        value = self.read_meter(meter)
-                    if self.calibration:
-                        data.data[level, index, repeat] = value
-                        count += 1
-                        self.readings.emit(count)
-                    else:
-                        data.data[index] = value
-                        count += 1
-                        snapshot = data["frequency", :count].C
-                        if converted is not None:
-                            converted[index] = self.curve.power_dBm(
-                                frequency, value
-                            )
-                            snapshot.set_prop(
-                                "power_dBm", converted[:count].copy()
-                            )
-                        self.progress.emit(snapshot, len(data.data))
+                meter.write("TR2")
+                power = meter.read_power()
+                if power == -999.9:
+                    raise ValueError("Gigatronics returned invalid power")
+                self.check_meter(meter)
+                data.data[index] = power
+                count += 1
+                # {{{ Queue only points acquired since the last notification.
+                #     Batch fast readings to give the GUI time to draw.
+                now = monotonic()
+                if count in (1, len(data.data)) or now - last_progress >= 0.1:
+                    self.progress.emit(
+                        data["frequency", published:count].C, count
+                    )
+                    published = count
+                    last_progress = now
+                # }}}
+            # }}}
         except Exception as error:
             errors.extend([str(error), *getattr(error, "__notes__", [])])
             if isinstance(error, OSError):
