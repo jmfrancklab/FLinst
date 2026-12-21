@@ -541,23 +541,30 @@ class TestReflectionWorker(unittest.TestCase):
         self.enterContext(
             mock.patch("Instruments.gds3504_eth.GDS3504", return_value=scope)
         )
-        scope.configure.side_effect = lambda *args: self.record(
-            "configure", *args
-        )
+
+        def configure(scale, offset, timebase):
+            scope.volts_per_div = scale
+            scope.offset_V = offset
+            self.record("configure", scale, offset, timebase)
+
+        scope.configure.side_effect = configure
         scope.close.side_effect = lambda: self.record("scope.close")
 
         def waveform():
             self.record("capture", self.frequency)
             volts = float(next(self.powers)) / 1000
             data = nddata(np.array([volts - 0.001, volts + 0.001]), "t")
-            data.set_prop("clipped", False)
+            data.set_prop(
+                "clipped",
+                abs(volts + scope.offset_V) >= 5 * scope.volts_per_div,
+            )
             data.set_prop(
                 "waveform_header",
                 {
                     "Sampling Period": 0.005,
                     "Horizontal Scale": 0.001,
-                    "Vertical Scale": 0.01,
-                    "Vertical Position": 0,
+                    "Vertical Scale": scope.volts_per_div,
+                    "Vertical Position": scope.offset_V,
                 },
             )
             return data
@@ -597,6 +604,55 @@ class TestReflectionWorker(unittest.TestCase):
                 ("scope.close",),
             ],
         )
+
+    def test_scope_widens_only_at_the_clipped_frequency(self):
+        scope = self.scope_fixture()
+        self.powers = iter([-10, -200, -180, -170, -12])
+        data = self.run_worker(
+            measurement="Scope", gds_ip="mock", gds_port=3002, offset_V=0.01
+        )
+        self.assertFalse(self.errors)
+        np.testing.assert_allclose(data.data, [-10, -170, -12])
+        np.testing.assert_allclose(
+            np.concatenate([b.data for b, _ in self.progress]), data.data
+        )
+        np.testing.assert_allclose(
+            data.get_prop("scope_volts_per_div"), [0.01, 0.05, 0.05]
+        )
+        self.assertEqual(
+            self.progress[-1][0].get_prop("active_volts_per_div"), 0.05
+        )
+        self.assertEqual(
+            [e[1] for e in self.events if e[0] == "capture"],
+            [5e9, 6e9, 6e9, 6e9, 7e9],
+        )
+        scope.configure.assert_called_once_with(0.01, 0.01, 0.001)
+        self.assertEqual(self.source.set_freq.call_count, 3)
+        self.source.set_power.assert_called_once_with(-10)
+        self.assertEqual(
+            self.source.set_rf.call_args_list,
+            [mock.call(True), mock.call(False)],
+        )
+
+    def test_scope_stops_at_maximum_scale(self):
+        scope = self.scope_fixture()
+        self.powers = iter([-1] + [30000] * len(module.SCOPE_SCALES))
+        data = self.run_worker(
+            measurement="Scope",
+            gds_ip="mock",
+            gds_port=3002,
+            volts_per_div=0.002,
+        )
+        self.assertIn("clipped at 6 GHz (5 V/div)", self.errors[0])
+        self.assertIn("Reduce source power", self.errors[0])
+        self.assertEqual(
+            scope.waveform.call_count, 1 + len(module.SCOPE_SCALES)
+        )
+        np.testing.assert_allclose(data.data, [-1])
+        np.testing.assert_array_equal(
+            data.get_prop("scope_volts_per_div"), [0.002]
+        )
+        self.assertEqual(data.get_prop("rf_status"), "off")
 
     def test_paired_calibration_and_calibrated_progress(self):
         """Match signed voltages and calibrated powers across batches."""
@@ -662,6 +718,19 @@ class TestReflectionWorker(unittest.TestCase):
             power,
         )
 
+        self.powers = iter([-100])
+        data = self.run_worker(
+            measurement="Scope",
+            gds_ip="mock",
+            gds_port=3002,
+            curve=curve,
+            detector_id=curve.detector_id,
+        )
+        self.assertIn("clipped at 5 GHz", self.errors[0])
+        self.assertIn("recalibrate", self.errors[0])
+        self.assertEqual(scope.volts_per_div, 0.01)
+        self.assertEqual(data.get_prop("rf_status"), "off")
+
     def test_extended_scope_memory_averages_requested_window(self):
         scope = self.scope_fixture()
         trace = nddata(np.full(25000, 0.03), "t")
@@ -688,7 +757,8 @@ class TestReflectionWorker(unittest.TestCase):
         args = dict(measurement="Scope", gds_ip="mock", gds_port=1234)
         read = scope.waveform.side_effect
         for case in [
-            "clip",
+            "cancel on clip",
+            "stale retry",
             "bad duration",
             "Horizontal Scale",
             "Vertical Scale",
@@ -705,8 +775,14 @@ class TestReflectionWorker(unittest.TestCase):
                         raise TimeoutError("scope timeout")
                     trace = read()
                     if self.frequency == 6e9:
-                        if case == "clip":
+                        if case == "cancel on clip":
                             trace.set_prop("clipped", True)
+                            self.worker.stop()
+                        elif case == "stale retry":
+                            trace.set_prop("clipped", True)
+                            trace.get_prop("waveform_header")[
+                                "Vertical Scale"
+                            ] = 0.01
                         elif case == "bad duration":
                             trace.get_prop("waveform_header")[
                                 "Sampling Period"
@@ -727,7 +803,7 @@ class TestReflectionWorker(unittest.TestCase):
                 )
                 self.assertEqual(
                     data.get_prop("status"),
-                    "canceled" if case == "cancel" else "error",
+                    "canceled" if case.startswith("cancel") else "error",
                 )
                 self.assertEqual(len(data.data), 2 if case == "cancel" else 1)
                 if case in (
@@ -738,9 +814,11 @@ class TestReflectionWorker(unittest.TestCase):
                     self.assertIn(f"{case} at 6 GHz", self.errors[0])
                     self.assertIn("scope reported 0.02", self.errors[0])
                     self.assertIn("Retry", self.errors[0])
-                elif case == "clip":
-                    self.assertIn("clipped at 6 GHz", self.errors[0])
-                    self.assertIn("increase Voltage scale", self.errors[0])
+                elif case == "stale retry":
+                    self.assertIn("Vertical Scale at 6 GHz", self.errors[0])
+                    self.assertIn("requested 0.02", self.errors[0])
+                elif case == "cancel on clip":
+                    self.assertEqual(scope.volts_per_div, 0.01)
         self.events.clear()
         scope.configure.side_effect = ValueError("wrong input impedance")
         data = self.run_worker(**args)

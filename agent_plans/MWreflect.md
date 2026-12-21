@@ -8,10 +8,11 @@ measure phase or calibrated S11, normalize traces, or fit Q.
 
 ## Measurement setup
 
-At startup MWreflect identifies each configured receiver while the source
-is idle. It selects the connected receiver and grays out unavailable ones.
-With both connected, it selects Gigatronics first. With neither connected,
-acquisition stays disabled. Reopen MWreflect after connecting a receiver.
+MWreflect checks both receivers independently with RF off. It selects the
+first available receiver, preferring Gigatronics if both are ready together.
+A later response enables that receiver without changing your selection.
+Acquisition stays disabled until at least one receiver responds. Reopen
+MWreflect after connecting a receiver.
 
 Open **Settings** to select a measurement device and an RF path:
 
@@ -33,23 +34,33 @@ RF paths and rated/allowed bands.
 For **GDS-3504 + HP 423A**, enter the scope endpoint as described in the
 Ethernet bench check below. Connect the HP 423A output to the selected
 channel with a BNC cable. Choose the detector polarity from the physical
-unit (standard negative or positive Option 003). Select a fixed vertical
-scale, offset and observation time. **Re-Capture** and **Repeat** verify the
+unit (standard negative or positive Option 003). Select the initial vertical
+scale, offset, and observation time. **Re-Capture** and **Repeat** verify the
 scope configuration before enabling RF, wait for settling at each frequency,
-then average the centered observation window of a fresh waveform. Clipping, invalid records or communication
-errors end the sweep and retain completed points.
+then average the centered observation window of a fresh waveform.
 
-If a waveform clips, open **Settings → Oscilloscope** and increase
-**Voltage scale** (for example, from 2 to 5 mV/div), or adjust **Vertical
-offset** to center the trace. In calibrated mode, use a lower source power
-within calibration coverage or repeat calibration at a larger V/div.
+In **Raw voltage**, a clipped waveform is discarded. MWreflect increases
+**Voltage scale** one step at a time (2, 5, 10, 20, 50 mV/div and so on)
+and retries the same frequency without changing source power or frequency.
+The wider scale stays in effect for the rest of that sweep. Each new sweep,
+including **Repeat**, starts at the selected scale. To avoid repeated
+retries, select the wider scale shown in the status line.
+
+Clipping at 5 V/div, invalid records, and communication errors end the sweep
+and retain completed points. Reduce source power or adjust **Vertical offset**
+if clipping persists. Calibration and calibrated power use a fixed scale and
+stop on the first clip. For calibrated power, reduce source power within
+calibration coverage or repeat calibration at a larger V/div.
 A settings mismatch reports the requested and measured timebase, voltage
 scale, or offset. Check the indicated setting and let MWreflect configure
 the scope on retry. Extra acquisition memory outside the requested time
 window is normal.
 
 The plot uses polarity-corrected mV. HDF5 stores the signed mean voltage
-in mV and the selected polarity with each trace. Source power is limited to
+in mV and the selected polarity with each trace. For raw scope sweeps,
+`scope_volts_per_div/sweep_NNN` records the scale used at each accepted
+frequency. The acquisition settings retain the starting scale.
+Source power is limited to
 **+17 dBm** for the detector and **+20 dBm** for Gigatronics.
 
 ### HP 423A calibration measurements
@@ -187,13 +198,16 @@ and closes the connections. A sweep reopens the selected receiver.
 ## Connections and USB access
 
 Edit `[network_params]` in `active.ini` in the directory from which you
-launch the application. For example, the reflection bench used:
+launch the application. Replace the example addresses below with the current
+addresses on your bench. Only the receiver you plan to use needs an entry.
 
 ```ini
 [network_params]
-prologix_ip = 192.168.0.168
+prologix_ip = 192.168.0.162
 prologix_port = 1234
 gigatronics_address = 7
+gds_ip = 192.168.0.195
+gds_port = 3002
 ```
 
 The source is always selected automatically. Connect exactly one matching
@@ -353,7 +367,9 @@ is explicitly marked as unresolved. Displayed sweep time includes connection
 setup, measurement, and cleanup; the additional settling setting alone does
 not determine refresh speed. The worker uses the controller's configured
 GPIB read timeout and the existing Prologix socket read timeout of 5 seconds
-per read. Slow full averaging can cause a reported timeout.
+per read. This limit does not cover the initial TCP connection or the
+controller's `++ver` response. A stalled Prologix check can delay process
+exit after the window closes and USB cleanup finishes.
 
 ## Saving and preferences
 

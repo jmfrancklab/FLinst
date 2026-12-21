@@ -20,6 +20,7 @@ from matplotlib.ticker import AutoLocator
 from Instruments.microwave_reflection_worker import (
     RF_PATHS,
     POWER_LIMITS,
+    SCOPE_SCALES,
     validate_sweep,
 )
 
@@ -456,9 +457,18 @@ class ReflectionWindow(qt6w.QMainWindow):
                     for index, data in enumerate(self.traces, start=1):
                         node = data.C.name(f"sweep_{index:03d}")
                         power = node.get_prop("power_dBm")
+                        scales = node.get_prop("scope_volts_per_div")
                         if power is not None:
                             node.unset_prop("power_dBm")
+                        if scales is not None:
+                            node.unset_prop("scope_volts_per_div")
                         node.hdf5_write(temporary.name, directory=directory)
+                        if scales is not None:
+                            node.data = scales
+                            node.set_units("V/div").hdf5_write(
+                                temporary.name + "/scope_volts_per_div",
+                                directory=directory,
+                            )
                         if power is not None:
                             node.data = power
                             node.set_units("dBm").hdf5_write(
@@ -680,9 +690,13 @@ class ReflectionWindow(qt6w.QMainWindow):
         # }}}
         self.progress_bar.setValue(count)
         if not self.worker.cancel.is_set():
-            self.status_text.setText(
+            message = (
                 f"Acquiring: {count} / {self.progress_bar.maximum()} points"
             )
+            scale = batch.get_prop("active_volts_per_div")
+            if scale is not None:
+                message += f" · {scale:g} V/div"
+            self.status_text.setText(message)
 
     @qt6c.Slot(object)
     def set_trace(self, data):
@@ -764,6 +778,11 @@ class ReflectionWindow(qt6w.QMainWindow):
                 message = f"Stopped: {count} points retained (incomplete)."
                 if self.data.get_prop("rf_status") == "off":
                     message += " RF off."
+            scales = self.data.get_prop("scope_volts_per_div")
+            if scales is not None and count:
+                initial = self.data.get_prop("acq_params")["volts_per_div"]
+                if scales[-1] > initial:
+                    message += f" Scale widened to {scales[-1]:g} V/div."
             self.status_text.setText(message)
         if (
             self.data is not None
@@ -981,16 +1000,20 @@ class ReflectionWindow(qt6w.QMainWindow):
             combo.currentIndexChanged.connect(self.on_setup_change)
         # }}}
 
-        # {{{ Fixed scope settings for a raw CW detector sweep.
+        # {{{ Scope settings for the CW detector.
         self.scope_box = qt6w.QGroupBox("Oscilloscope")
         scope_form = qt6w.QFormLayout(self.scope_box)
         self.scope_channel = qt6w.QComboBox()
         for n in range(1, 5):
             self.scope_channel.addItem(f"CH{n}", n)
         self.scope_scale = qt6w.QComboBox()
-        for value in [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5]:
+        for value in SCOPE_SCALES:
             self.scope_scale.addItem(f"{value:g} V/div", value)
         self.scope_scale.setCurrentIndex(2)
+        self.scope_scale.setToolTip(
+            "Raw sweeps start here and increase V/div only on clipping. "
+            "Calibration and calibrated power use a fixed scale."
+        )
         self.scope_offset = qt6w.QDoubleSpinBox()
         self.scope_offset.setRange(-0.5, 0.5)
         self.scope_offset.setDecimals(3)

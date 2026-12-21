@@ -20,6 +20,7 @@ RF_PATHS = {
     "Direct": (5e9, 9e9),
 }
 POWER_LIMITS = {"Gigatronics": 20, "Scope": 17}
+SCOPE_SCALES = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5)
 
 
 # SINGLE_USE_EXCEPTION Also used by the GUI to validate edits before capture.
@@ -122,7 +123,7 @@ class ReflectionWorker(qt6c.QThread):
             if channel not in (1, 2, 3, 4) or polarity not in (-1, 1):
                 raise ValueError("Invalid scope channel or detector polarity")
             if not (
-                0.002 <= volts_per_div <= 5
+                SCOPE_SCALES[0] <= volts_per_div <= SCOPE_SCALES[-1]
                 and np.isfinite(offset_V)
                 and 1 <= observation_ms <= 1000
             ):
@@ -223,7 +224,7 @@ class ReflectionWorker(qt6c.QThread):
         errors = []
         rf_status = "not_connected"
         started = monotonic()
-        converted = None
+        converted = scales = None
         try:
             if self.curve is not None:
                 converted = np.full(len(self.frequencies), np.nan)
@@ -310,11 +311,12 @@ class ReflectionWorker(qt6c.QThread):
                             "Scope identity or channel differs "
                             "from calibration."
                         )
-                scope.configure(
-                    self.settings["volts_per_div"],
-                    self.settings["offset_V"],
-                    self.settings["observation_ms"] / 10000,
-                )
+                scale = self.settings["volts_per_div"]
+                offset = self.settings["offset_V"]
+                timebase = self.settings["observation_ms"] / 10000
+                if not self.calibration and self.curve is None:
+                    scales = np.empty(len(self.frequencies))
+                scope.configure(scale, offset, timebase)
             else:
                 from Instruments.gpib_eth import prologix_connection
                 from Instruments.gigatronics import gigatronics
@@ -389,55 +391,63 @@ class ReflectionWorker(qt6c.QThread):
                     if self.cancel.is_set():
                         return
                     if scope is not None:
-                        # Capture a fresh waveform after settling.
-                        trace = scope.waveform()
-                        if trace.get_prop("clipped"):
-                            scale = self.settings["volts_per_div"]
-                            raise ValueError(
-                                f"CH{self.settings['channel']} waveform "
-                                f"clipped at {frequency / 1e9:.9g} GHz "
-                                f"({scale:g} V/div). "
-                                + (
-                                    "Use a lower source power within the "
-                                    "calibration range, or recalibrate with "
-                                    "a larger V/div."
-                                    if self.curve is not None
-                                    else "In Settings → Oscilloscope, "
-                                    "increase Voltage scale (V/div) or "
-                                    "adjust Vertical offset to center the "
-                                    "trace, then retry."
-                                )
-                            )
-                        header = trace.get_prop("waveform_header")
-                        for field, requested, unit in (
-                            (
-                                "Horizontal Scale",
-                                self.settings["observation_ms"] / 10000,
-                                "s/div",
-                            ),
-                            (
-                                "Vertical Scale",
-                                self.settings["volts_per_div"],
-                                "V/div",
-                            ),
-                            (
-                                "Vertical Position",
-                                self.settings["offset_V"],
-                                "V",
-                            ),
-                        ):
-                            actual = float(header[field])
-                            if not np.isclose(
-                                actual, requested, rtol=1e-4, atol=1e-9
+                        # {{{ Retry only clipped raw voltage at this frequency.
+                        #     Verify the waveform settings before deciding
+                        #     whether a new acquisition is appropriate.
+                        while True:
+                            trace = scope.waveform()
+                            header = trace.get_prop("waveform_header")
+                            for field, requested, unit in (
+                                ("Horizontal Scale", timebase, "s/div"),
+                                ("Vertical Scale", scale, "V/div"),
+                                ("Vertical Position", offset, "V"),
                             ):
+                                actual = float(header[field])
+                                if not np.isclose(
+                                    actual, requested, rtol=1e-4, atol=1e-9
+                                ):
+                                    raise ValueError(
+                                        f"{field} at {frequency / 1e9:.9g} "
+                                        f"GHz: requested {requested:g} "
+                                        f"{unit}, scope reported {actual:g} "
+                                        f"{unit}. Check the timebase, voltage "
+                                        "scale, and offset. Retry without "
+                                        "changing the front panel."
+                                    )
+                            if not trace.get_prop("clipped"):
+                                break
+                            if self.cancel.is_set():
+                                return
+                            if scales is None or scale == SCOPE_SCALES[-1]:
+                                if self.curve is not None:
+                                    hint = (
+                                        "Lower the source power within the "
+                                        "calibration range or recalibrate "
+                                        "at a larger V/div."
+                                    )
+                                elif self.calibration:
+                                    hint = (
+                                        "Increase Voltage scale in Settings "
+                                        "and repeat the detector stage."
+                                    )
+                                else:
+                                    hint = (
+                                        "Maximum scale reached. Reduce "
+                                        "source power or adjust the offset."
+                                    )
                                 raise ValueError(
-                                    f"{field} at {frequency / 1e9:.9g} GHz: "
-                                    f"requested {requested:g} {unit}, scope "
-                                    f"reported {actual:g} {unit}. Check the "
-                                    "timebase, voltage scale, and offset on "
-                                    "the scope. Retry without changing the "
-                                    "front panel during acquisition."
+                                    f"CH{self.settings['channel']} waveform "
+                                    f"clipped at {frequency / 1e9:.9g} GHz "
+                                    f"({scale:g} V/div). {hint}"
                                 )
+                            scale = next(v for v in SCOPE_SCALES if v > scale)
+                            scope.volts_per_div = scale
+                            if self.cancel.is_set():
+                                return
+                            scope.offset_V = offset
+                            if self.cancel.is_set():
+                                return
+                        # }}}
                         # {{{ The scope can return more than ten divisions
                         #     of memory. Average the centered time window.
                         interval_ms = 1000 * float(header["Sampling Period"])
@@ -461,6 +471,8 @@ class ReflectionWorker(qt6c.QThread):
                                 "Invalid detector voltage. Check the selected "
                                 "scope channel for a stable DC trace."
                             )
+                        if scales is not None:
+                            scales[index] = scale
                     else:
                         meter.write("TR2")
                         value = meter.read_power()
@@ -490,6 +502,8 @@ class ReflectionWorker(qt6c.QThread):
                         batch.set_prop(
                             "power_dBm", converted[published:count].copy()
                         )
+                    if scales is not None:
+                        batch.set_prop("active_volts_per_div", scale)
                     self.progress.emit(batch, count)
                     published = count
                     last_progress = now
@@ -543,6 +557,8 @@ class ReflectionWorker(qt6c.QThread):
                     power = converted[:count].copy()
                     data.set_prop("power_dBm", power)
                     data.set_prop("invalid_points", int(np.isnan(power).sum()))
+                if scales is not None:
+                    data.set_prop("scope_volts_per_div", scales[:count].copy())
                 data.set_prop("complete", complete)
                 data.set_prop(
                     "status",

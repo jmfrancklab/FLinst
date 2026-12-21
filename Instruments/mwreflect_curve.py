@@ -9,6 +9,7 @@ import numpy as np
 from pyspecdata import nddata, nddata_hdf5
 
 
+# SINGLE_USE_EXCEPTION Shared by the calibration dialog and curve builder.
 def repeat_statistics(raw):
     """Return the mean and sample SD in mW (meter) or signed mV (scope)."""
     values = 10 ** (raw.data / 10) if raw.get_units() == "dBm" else raw.data

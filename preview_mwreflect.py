@@ -48,8 +48,8 @@ class PreviewScope:
         self.channel = channel
 
     def configure(self, scale, offset, seconds_per_div):
-        self.scale = scale
-        self.offset = offset
+        self.volts_per_div = scale
+        self.offset_V = offset
         self.interval = 10 * seconds_per_div / 100
 
     def waveform(self):
@@ -60,11 +60,13 @@ class PreviewScope:
             {
                 "Sampling Period": self.interval,
                 "Horizontal Scale": self.interval * 10,
-                "Vertical Scale": self.scale,
-                "Vertical Position": self.offset,
+                "Vertical Scale": self.volts_per_div,
+                "Vertical Position": self.offset_V,
             },
         )
-        data.set_prop("clipped", abs(volts + self.offset) >= 5 * self.scale)
+        data.set_prop(
+            "clipped", abs(volts + self.offset_V) >= 5 * self.volts_per_div
+        )
         return data
 
     def close(self):

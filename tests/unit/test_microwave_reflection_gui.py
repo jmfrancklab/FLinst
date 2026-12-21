@@ -96,6 +96,36 @@ class TestReflectionGUI(unittest.TestCase):
         if event == ("rf", False) and not self.gate.wait(5):
             raise TimeoutError("Test did not release source cleanup")
 
+    def test_startup_is_idle_and_connection_fields_are_not_editable(self):
+        """Check the default plot, read-only connections, and tab order."""
+        w = self.window
+        self.assertFalse(self.bench.events)
+        self.assertIsNone(w.rf_path_combo.currentData())
+        self.assertFalse(w.scope_box.isVisible())
+        self.assertEqual(w.spinbox_points.value(), 101)
+        self.assertEqual(w.spinbox_settling.value(), 10)
+        self.assertEqual(w.axes.get_xlabel(), "Frequency / GHz")
+        self.assertEqual(w.axes.get_ylabel(), "Reflected power / dBm")
+        self.assertEqual(w.axes.xaxis.label.get_color(), "white")
+        self.assertFalse(w.measurement_combo.isVisible())
+        QTest.keyClick(w.settings_button, gui.qt6c.Qt.Key_Space)
+        self.assertTrue(w.measurement_combo.isVisible())
+        connections = next(
+            box
+            for box in w.findChildren(qt6w.QGroupBox)
+            if box.title() == "Connections"
+        )
+        self.assertFalse(connections.findChildren(qt6w.QLineEdit))
+        w.measurement_combo.setFocus()
+        for control in [
+            w.rf_path_combo,
+            w.textbox1,
+            w.textbox2,
+            w.textbox_power,
+        ]:
+            QTest.keyClick(app.focusWidget(), gui.qt6c.Qt.Key_Tab)
+            self.assertIs(app.focusWidget(), control)
+
     def test_explicit_range_power_and_connections_are_required(self):
         """Enter valid and invalid sweep settings to verify that acquisition
         starts only with explicit limits, power, and a configured
@@ -169,6 +199,16 @@ class TestReflectionGUI(unittest.TestCase):
                 meter_probe.assert_called_once_with("test.invalid", 1234, 13)
                 scope_probe.assert_called_once_with("scope.invalid", 3002)
                 self.assertEqual(combo.currentData(), selected)
+                window.rf_path_combo.setCurrentIndex(1)
+                window.textbox1.setText("5")
+                window.textbox2.setText("7")
+                window.textbox_power.setText("-10")
+                self.assertEqual(
+                    window.draw_button.isEnabled(), meter or scope
+                )
+                self.assertEqual(
+                    window.repeat_button.isEnabled(), meter or scope
+                )
                 window.on_calibrate()
                 if selected is None:
                     self.assertIsNone(window.calibration)
@@ -639,6 +679,8 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(np.isfinite(dialog.raw.data).sum(), 1)
         self.assertEqual(dialog.raw.get_prop("rf_status"), "off")
         self.assertIn("clipped", dialog.status.text())
+        self.assertEqual(scope.waveform.call_count, 20)
+        self.assertEqual(scope.volts_per_div, 0.01)
         self.assertIs(dialog.records["reference"][0], reference)
 
     def test_reference_invalid_settings_open_no_measurement_connection(self):
@@ -954,6 +996,7 @@ class TestReflectionGUI(unittest.TestCase):
 
     def test_scope_plot_and_hdf5_preserve_the_measured_sign(self):
         self.bench.scope_fixture()
+        self.bench.powers = iter([-10, -70, -30, -12])
         self.enterContext(mock.patch.object(gui, "GDS_IP", "mock"))
         self.enterContext(mock.patch.object(gui, "GDS_PORT", 1234))
         self.enterContext(mock.patch.object(gui, "PROLOGIX_IP", None))
@@ -966,6 +1009,8 @@ class TestReflectionGUI(unittest.TestCase):
             self.window.trace_lines[-1].get_ydata(), [10, 30, 12]
         )
         self.assertIn("5 GHz, 10.000 mV", self.window.minimum_text.get_text())
+        self.assertIn("widened to 0.02 V/div", self.window.status_text.text())
+        self.assertEqual(self.window.scope_scale.currentData(), 0.01)
         self.window.scope_polarity.setCurrentIndex(1)
         self.bench.powers = iter(["8", "2", "7"])
         self.window.draw_button.click()
@@ -986,6 +1031,17 @@ class TestReflectionGUI(unittest.TestCase):
         )
         np.testing.assert_allclose(loaded.data, [-10, -30, -12])
         self.assertEqual(loaded.get_units(), "mV")
+        self.assertEqual(loaded.get_prop("acq_params")["volts_per_div"], 0.01)
+        for index, expected in [(1, [0.01, 0.02, 0.02]), (2, [0.01] * 3)]:
+            scales = nddata_hdf5(
+                f"detector.h5/scope_volts_per_div/sweep_{index:03d}",
+                directory=self.directory.name,
+            )
+            np.testing.assert_array_equal(scales.data, expected)
+            np.testing.assert_array_equal(
+                scales.getaxis("frequency"), loaded.getaxis("frequency")
+            )
+            self.assertEqual(scales.get_units(), "V/div")
         self.assertEqual(
             loaded.get_prop("acq_params")["detector_polarity"], -1
         )
@@ -1051,8 +1107,15 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertIs(first_worker.source, self.bench.source)
         self.window.on_recapture()
         self.assertIs(self.window.worker, first_worker)
-        self.assertFalse(self.window.textbox1.isEnabled())
-        self.assertFalse(self.window.step_unit.isEnabled())
+        for control in [
+            self.window.textbox1,
+            self.window.step_unit,
+            self.window.measurement_combo,
+            self.window.rf_path_combo,
+            self.window.canvas,
+            self.window.mpl_toolbar,
+        ]:
+            self.assertFalse(control.isEnabled())
         self.wait_until(lambda: self.window.progress_bar.value() == 1)
         np.testing.assert_array_equal(
             self.window.trace_lines[-1].get_ydata(), [-10]
@@ -1072,6 +1135,13 @@ class TestReflectionGUI(unittest.TestCase):
         )
         self.assertEqual(self.window.data.get_prop("status"), "complete")
         self.assertEqual(self.window.data.get_prop("rf_status"), "off")
+        self.assertIn(
+            "6 GHz, -30.000 dBm", self.window.minimum_text.get_text()
+        )
+        self.assertIn(
+            "Complete: 3 points. RF off.", self.window.status_text.text()
+        )
+        self.assertTrue(self.window.canvas.isEnabled())
         self.assertTrue(self.window.draw_button.isEnabled())
         self.assertTrue(self.window.textbox1.isEnabled())
         self.assertTrue(self.window.step_unit.isEnabled())
@@ -1131,6 +1201,8 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.window.data.get_prop("status"), "canceled")
         self.assertEqual(len(self.window.data.data), 2)
         self.assertFalse(self.window.data.get_prop("complete"))
+        self.assertEqual(self.window.trace_lines[-1].get_linestyle(), "--")
+        self.assertIn("incomplete", self.window.status_text.text())
         self.assertEqual(len(self.window.minimum_marker.get_xdata()), 0)
         self.assertEqual(self.window.data.get_prop("rf_status"), "off")
 
@@ -1227,6 +1299,13 @@ class TestReflectionGUI(unittest.TestCase):
         for index, event in enumerate(self.bench.events):
             if event == ("tcp.open",) and index:
                 self.assertEqual(self.bench.events[index - 1], ("tcp.close",))
+        alphas = [line.get_alpha() for line in self.window.trace_lines]
+        self.assertEqual(alphas, sorted(alphas))
+        self.assertEqual(alphas[-1], 1)
+        self.assertLess(alphas[0], alphas[-2])
+        self.assertIn("-37.000 dBm", self.window.minimum_text.get_text())
+        self.assertEqual(len(self.window.minimum_marker.get_xdata()), 1)
+        self.assertIn("Last sweep:", self.window.elapsed_text.text())
         self.assertEqual(
             self.window.last_elapsed,
             self.window.traces[-1].get_prop("elapsed_s"),
@@ -1562,6 +1641,11 @@ class TestReflectionGUI(unittest.TestCase):
             self.window.plot_save_action.trigger()
         png = gui.qt6g.QImage(str(destination.with_suffix(".png")))
         self.assertFalse(png.isNull())
+        self.assertEqual(png.pixelColor(0, 0).name(), "#202020")
+        self.assertEqual(png.pixelColor(0, 0).alpha(), 255)
+        self.assertEqual(
+            (png.width(), png.height()), self.window.canvas.get_width_height()
+        )
         np.testing.assert_array_equal(self.window.axes.get_xlim(), [5.4, 6.4])
         original = destination.with_suffix(".png").read_bytes()
         with (
