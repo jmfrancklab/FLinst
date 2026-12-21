@@ -45,6 +45,7 @@ class TestReflectionGUI(unittest.TestCase):
                 },
             ),
             mock.patch.object(gui, "PROLOGIX_IP", "test.invalid"),
+            mock.patch.object(gui, "PROLOGIX_PORT", 1234),
             mock.patch.object(gui, "GIGATRONICS_ADDRESS", 13),
             mock.patch.object(gui, "GDS_IP", ""),
             mock.patch.object(gui, "GDS_PORT", 0),
@@ -57,7 +58,9 @@ class TestReflectionGUI(unittest.TestCase):
             "socket.socket", side_effect=AssertionError("Network")
         ):
             self.window = gui.ReflectionWindow(self.bench.source)
-            self.window.set_receivers({})
+            for check in self.window.checks.values():
+                check.error = ""
+            self.window.set_receivers()
             self.window.show()
             app.processEvents()
 
@@ -127,6 +130,100 @@ class TestReflectionGUI(unittest.TestCase):
                 self.assertFalse(field.hasAcceptableInput())
                 self.assertFalse(self.window.draw_button.isEnabled())
                 self.assertFalse(self.window.repeat_button.isEnabled())
+
+    def test_startup_selects_only_identified_receivers(self):
+        """Enable only identified receivers in both windows."""
+        for meter, scope, selected in [
+            (True, False, "Gigatronics"),
+            (False, True, "Scope"),
+            (True, True, "Gigatronics"),
+            (False, False, None),
+        ]:
+            with (
+                self.subTest(meter=meter, scope=scope),
+                mock.patch.object(gui, "GDS_IP", "scope.invalid"),
+                mock.patch.object(gui, "GDS_PORT", 3002),
+                mock.patch(
+                    "Instruments.mwreflect_connection.meter_identity",
+                    side_effect=None if meter else TimeoutError("No meter"),
+                ) as meter_probe,
+                mock.patch(
+                    "Instruments.gds3504_eth.GDS3504",
+                    side_effect=None if scope else TimeoutError("No scope"),
+                ) as scope_probe,
+            ):
+                window = gui.ReflectionWindow(self.bench.source)
+                combo = window.measurement_combo
+                self.assertEqual(combo.currentIndex(), -1)
+                self.assertIn("Checking", window.status_text.text())
+                self.assertFalse(window.draw_button.isEnabled())
+                for check in window.checks.values():
+                    check.start()
+                for check in window.checks.values():
+                    self.assertTrue(check.wait(2000))
+                app.processEvents()
+                meter_probe.assert_called_once_with("test.invalid", 1234, 13)
+                scope_probe.assert_called_once_with("scope.invalid", 3002)
+                self.assertEqual(combo.currentData(), selected)
+                window.on_calibrate()
+                if selected is None:
+                    self.assertIsNone(window.calibration)
+                    for text in ["No receiver", "GPIB", "Socket Server"]:
+                        self.assertIn(text, window.status_text.text())
+                else:
+                    dialog = window.calibration
+                    for box in [combo, dialog.stage]:
+                        self.assertEqual(
+                            box.model().item(0).isEnabled(), meter
+                        )
+                        self.assertEqual(
+                            box.model().item(1).isEnabled(), scope
+                        )
+                    self.assertEqual(dialog.detector, not meter)
+                    dialog.close()
+                window.close()
+        self.assertFalse(self.bench.events)
+
+    def test_slow_meter_does_not_block_or_replace_scope(self):
+        """Keep the scope usable while the Prologix handshake is pending."""
+        window = self.window
+        combo = window.measurement_combo
+        combo.setCurrentIndex(-1)
+        for check in window.checks.values():
+            check.error = None
+        window.set_receivers()
+        self.enter_settings()
+        with (
+            mock.patch.object(gui, "GDS_IP", "scope.invalid"),
+            mock.patch.object(gui, "GDS_PORT", 3002),
+            mock.patch(
+                "Instruments.mwreflect_connection.meter_identity",
+                side_effect=lambda *args: self.gate.wait(5),
+            ),
+            mock.patch("Instruments.gds3504_eth.GDS3504"),
+        ):
+            for check in window.checks.values():
+                check.start()
+            try:
+                self.wait_until(lambda: combo.currentData() == "Scope")
+                self.assertTrue(window.checks["Gigatronics"].isRunning())
+                self.assertFalse(combo.model().item(0).isEnabled())
+                self.assertTrue(window.draw_button.isEnabled())
+                self.assertTrue(window.repeat_button.isEnabled())
+                window.on_calibrate()
+                stage = window.calibration.stage
+                self.assertFalse(stage.model().item(0).isEnabled())
+            finally:
+                self.gate.set()
+                for check in window.checks.values():
+                    self.assertTrue(check.wait(2000))
+            app.processEvents()
+            self.assertEqual(combo.currentData(), "Scope")
+            self.assertTrue(combo.model().item(0).isEnabled())
+            self.assertTrue(stage.model().item(0).isEnabled())
+            self.assertEqual(stage.currentData(), "detector")
+            window.calibration.close()
+        self.assertFalse(self.bench.events)
 
     def test_excess_power_cannot_start_single_or_repeat_sweep(self):
         """Try excessive and nonfinite power through both sweep controls so
@@ -1648,6 +1745,9 @@ class TestReflectionGUI(unittest.TestCase):
                     mock.patch.object(gui.qt6w, "QApplication") as application,
                     mock.patch.object(gui, "ReflectionWindow") as window,
                 ):
+                    probe = mock.Mock()
+                    probe.wait.side_effect = lambda: events.append("probe")
+                    window.return_value.checks = {"Gigatronics": probe}
                     worker = window.return_value.worker
                     worker.stop.side_effect = lambda: events.append("stop")
                     worker.wait.side_effect = lambda: events.append("wait")
@@ -1661,10 +1761,47 @@ class TestReflectionGUI(unittest.TestCase):
                             gui.main()
                     else:
                         gui.main()
-                self.assertEqual(events, ["stop", "wait", "exit"])
+                probe.start.assert_called_once()
+                self.assertEqual(events, ["stop", "wait", "exit", "probe"])
 
 
 class TestReflectionConfiguration(unittest.TestCase):
+    def test_invalid_port_disables_only_its_receiver(self):
+        """Skip the invalid port and identify the other receiver."""
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.chdir(directory),
+            mock.patch(
+                "Instruments.mwreflect_connection.meter_identity"
+            ) as meter,
+            mock.patch("Instruments.gds3504_eth.GDS3504") as scope,
+        ):
+            path = pathlib.Path.cwd() / "active.ini"
+            for invalid in ("Gigatronics", "Scope"):
+                with self.subTest(invalid=invalid):
+                    path.write_text(
+                        "[network_params]\n"
+                        "prologix_ip = meter.invalid\n"
+                        "gigatronics_address = 7\n"
+                        "gds_ip = scope.invalid\n"
+                        + (
+                            "prologix_port = bad\ngds_port = 3002\n"
+                            if invalid == "Gigatronics"
+                            else "gds_port = bad\n"
+                        )
+                    )
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    for name in module.POWER_LIMITS:
+                        check = module.ReceiverCheck(name)
+                        check.run()
+                        if name == invalid:
+                            self.assertIn(str(path), check.error)
+                        else:
+                            self.assertEqual(check.error, "")
+            meter.assert_called_once_with("meter.invalid", 1234, 7)
+            scope.assert_called_once_with("scope.invalid", 3002)
+
     def test_ini_connections_without_hardware_or_configuration_writes(self):
         """Load connection addresses from an INI file while blocking network
         access to verify that startup only reads the configuration.

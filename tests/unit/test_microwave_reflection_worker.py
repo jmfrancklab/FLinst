@@ -9,6 +9,8 @@ from unittest import mock
 import numpy as np
 import PySide6.QtCore as qt6c
 from pyspecdata import nddata
+from Instruments import gigatronics
+from Instruments.mwreflect_curve import DetectorCalibration
 
 spec = importlib.util.spec_from_file_location(
     "reflection_worker",
@@ -233,9 +235,9 @@ class TestReflectionWorker(unittest.TestCase):
             data.data,
         )
         np.testing.assert_array_equal(
-            np.concatenate([
-                batch.getaxis("frequency") for batch, _ in self.progress
-            ]),
+            np.concatenate(
+                [batch.getaxis("frequency") for batch, _ in self.progress]
+            ),
             data.getaxis("frequency"),
         )
 
@@ -245,6 +247,7 @@ class TestReflectionWorker(unittest.TestCase):
         """Verify that setup selects sensor A without using the display command
         that the 8541C rejects.
         """
+
         def reject_display_channel(event):
             if event == ("write", "CH 1 EN"):
                 self.status = "160"
@@ -260,6 +263,7 @@ class TestReflectionWorker(unittest.TestCase):
         """Simulate a rejected setup command so the failure names the command
         and the sweep stops before enabling RF.
         """
+
         def reject_cw(event):
             if event == ("write", "CW A"):
                 self.status = "160"
@@ -323,14 +327,40 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertNotIn(("write", "TR2"), self.events)
         self.assertEqual(self.results[0].get_prop("rf_status"), "off")
 
-    def test_invalid_meter_reading_stops_sweep(self):
-        """Stop after the driver exhausts its reads and keep valid points."""
-        self.powers = iter([-10, -999.9, -12])
+    def test_meter_retries_do_not_retrigger_or_advance_frequency(self):
+        """Exercise the shared driver with a timeout and a partial reply."""
+        meter = gigatronics.__new__(gigatronics)
+        meter.write = self.write_meter
+        meter.readline = self.read_meter
+        meter.close = self.meter.close
+        self.factories["gigatronics"].side_effect = None
+        self.factories["gigatronics"].return_value = meter
+        self.powers = iter(
+            ["-1.0000", "-1.0000E+01", "-3.0000E+01", "-1.2000E+01"]
+        )
+
+        def timeout(event):
+            if event == ("read", "TR2") and self.events.count(event) == 1:
+                raise TimeoutError("First read timed out")
+
+        self.hook = timeout
         data = self.run_worker()
-        np.testing.assert_array_equal(data.data, [-10])
-        self.assertEqual(data.get_prop("status"), "error")
-        self.assertEqual(data.get_prop("rf_status"), "off")
-        self.assertTrue(self.errors)
+        self.assertFalse(self.errors)
+        np.testing.assert_array_equal(data.data, [-10, -30, -12])
+        self.assertEqual(self.events.count(("write", "TR2")), 3)
+        self.assertEqual(self.events.count(("read", "TR2")), 5)
+        self.connection.socket.sendall.assert_not_called()
+
+    def test_invalid_meter_reading_stops_sweep(self):
+        """Keep valid points when the next meter reading is unusable."""
+        for value in [-999.9, 9e40, np.nan, np.inf, -np.inf]:
+            with self.subTest(value=value):
+                self.powers = iter([-10, value, -12])
+                data = self.run_worker()
+                np.testing.assert_array_equal(data.data, [-10])
+                self.assertEqual(data.get_prop("status"), "error")
+                self.assertEqual(data.get_prop("rf_status"), "off")
+                self.assertTrue(self.errors)
 
     def test_each_trigger_waits_for_the_requested_settling(self):
         """Measure the delay before each trigger so the meter never samples
@@ -380,6 +410,7 @@ class TestReflectionWorker(unittest.TestCase):
         """Return a numeric reading with a meter error and verify that the
         trace excludes the unreliable point.
         """
+
         def error_on_read(event):
             if event == ("read", "TR2"):
                 self.status = "008"
@@ -565,6 +596,70 @@ class TestReflectionWorker(unittest.TestCase):
                 ("rf", False),
                 ("scope.close",),
             ],
+        )
+
+    def test_paired_calibration_and_calibrated_progress(self):
+        """Match signed voltages and calibrated powers across batches."""
+        scope = self.scope_fixture()
+        scope.channel = 1
+        self.source.get_power.side_effect = lambda: (
+            self.source.set_power.call_args.args[0]
+        )
+        raw = []
+        for values in ([-10] * 9 + [0] * 9, [-1] * 9 + [-3] * 9):
+            self.powers = iter(values)
+            worker = module.CalibrationWorker(
+                self.source,
+                -10,
+                0,
+                10,
+                reference=raw[0] if raw else None,
+                points=3,
+                settling_ms=0,
+                prologix_ip="test.invalid",
+                gpib_address=13,
+                gds_ip="mock",
+                gds_port=3002,
+            )
+            counts = []
+            worker.readings.connect(counts.append, qt6c.Qt.DirectConnection)
+            worker.result.connect(raw.append, qt6c.Qt.DirectConnection)
+            worker.start()
+            self.assertTrue(worker.wait(5000))
+            self.assertEqual(counts, list(range(1, 19)))
+            np.testing.assert_allclose(
+                raw[-1].data, np.reshape(values, (2, 3, 3))
+            )
+            self.assertEqual(raw[-1].get_prop("rf_status"), "off")
+        self.assertEqual(self.events.count(("write", "TR2")), 18)
+        self.assertEqual(scope.waveform.call_count, 18)
+        self.assertEqual(
+            [event[1] for event in self.events if event[0] == "power"],
+            [-10, 0, -10, 0],
+        )
+        curve = DetectorCalibration(*raw)
+        curve.detector_id = "HP-test"
+        curve.file_sha256 = "test-digest"
+        self.powers = iter([-1, -0.5, -3])
+        with mock.patch.object(module, "monotonic", return_value=0):
+            data = self.run_worker(
+                measurement="Scope",
+                gds_ip="mock",
+                gds_port=3002,
+                curve=curve,
+                detector_id=curve.detector_id,
+            )
+        self.assertFalse(self.errors)
+        self.assertEqual([count for _, count in self.progress], [1, 3])
+        np.testing.assert_allclose(data.data, [-1, -0.5, -3])
+        self.assertEqual(data.get_prop("invalid_points"), 1)
+        power = data.get_prop("power_dBm")
+        np.testing.assert_allclose(power, [-10, np.nan, 0], atol=1e-12)
+        np.testing.assert_array_equal(
+            np.concatenate(
+                [b.get_prop("power_dBm") for b, _ in self.progress]
+            ),
+            power,
         )
 
     def test_extended_scope_memory_averages_requested_window(self):

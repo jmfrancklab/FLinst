@@ -33,12 +33,12 @@ def test_gigatronics_follows_minicircuits_power_steps():
                 source.rf = True
             sleep(2)  # Let the free-running meter settle at the new power.
             reading_dBm = meter.read_power()
-            assert math.isfinite(reading_dBm) and reading_dBm != -999.9, (
-                f"Invalid meter reading at {power_dBm} dBm: {reading_dBm}"
-            )
+            assert (
+                math.isfinite(reading_dBm) and reading_dBm != -999.9
+            ), f"Invalid meter reading at {power_dBm} dBm: {reading_dBm}"
             readings_dBm.append(reading_dBm)
 
     low, high, low_again = readings_dBm
-    assert (high - low, low_again - high) == pytest.approx((10, -10), abs=1), (
-        f"Gigatronics readings in dBm for -20, -10, -20 dBm: {readings_dBm}"
-    )
+    assert (high - low, low_again - high) == pytest.approx(
+        (10, -10), abs=1
+    ), f"Gigatronics readings in dBm for -20, -10, -20 dBm: {readings_dBm}"

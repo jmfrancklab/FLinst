@@ -134,9 +134,7 @@ class TestReflectionConnection(unittest.TestCase):
         ]:
             with self.subTest(reply=reply):
                 self.socket.reset_mock()
-                self.socket.recv.side_effect = (
-                    [b"Prologix 1.0\r\n", reply]
-                )
+                self.socket.recv.side_effect = [b"Prologix 1.0\r\n", reply]
                 self.assertEqual(self.module.main(), 1)
                 self.socket.close.assert_called_once()
                 self.assertTrue(self.source.usb.closed)

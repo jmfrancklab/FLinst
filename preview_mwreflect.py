@@ -17,14 +17,17 @@ class PreviewMeter:
     def write(self, command):
         self.command = command
 
-    def readline(self, complete=True):
+    def readline(self):
         if self.command == "*IDN?":
             return "GIGA-TRONICS,8541C,MOCK,PREVIEW"
         if self.command == "*ESR?":
             return "000"
+        raise ValueError(f"Unexpected preview query {self.command!r}")
+
+    def read_power(self):
         if self.command != "TR2":
             raise ValueError(f"Unexpected preview query {self.command!r}")
-        return f"{preview_power():.4f}"
+        return preview_power()
 
     def close(self):
         pass
@@ -69,7 +72,9 @@ class PreviewScope:
 
 
 if __name__ == "__main__":
+    # SINGLE_USE_EXCEPTION Keep QApplication alive while building the window.
     app = gui.qt6w.QApplication(sys.argv)
+    # SINGLE_USE_EXCEPTION The preview callbacks also read this source.
     source = SimpleNamespace(
         model="Mock SSG", serial_number="MOCK", firmware="PREVIEW", rf=False
     )
@@ -84,7 +89,9 @@ if __name__ == "__main__":
         patch("socket.socket.connect", side_effect=RuntimeError("Mock only")),
     ):
         window = gui.ReflectionWindow(source)
-        window.set_receivers({})
+        for check in window.checks.values():
+            check.error = ""
+        window.set_receivers()
         window.setWindowTitle("MWreflect — mock instrument preview")
         window.fig.suptitle("Mock instrument data", color="white")
         window.rf_path_combo.currentIndexChanged.connect(

@@ -5,8 +5,8 @@ under a public-domain license.
 """
 
 import sys
-import numpy as np
 import configparser
+from contextlib import ExitStack
 from math import ceil, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +17,11 @@ import PySide6.QtGui as qt6g
 import matplotlib.backends.backend_qtagg as mqt6ag
 from matplotlib.figure import Figure
 from matplotlib.ticker import AutoLocator
+from Instruments.microwave_reflection_worker import (
+    RF_PATHS,
+    POWER_LIMITS,
+    validate_sweep,
+)
 
 LIVE_PLOT_POINTS = 2000
 
@@ -47,34 +52,47 @@ except ValueError:
 class ReceiverCheck(qt6c.QThread):
     """Identify the receivers independently before enabling acquisition."""
 
-    checked = qt6c.Signal(dict)
+    def __init__(self, receiver):
+        super().__init__()
+        self.receiver = receiver
+        self.error = None  # Pending until identification finishes.
 
     def run(self):
-        errors = {}
+        path = Path.cwd() / "active.ini"
         try:
-            from Instruments.mwreflect_connection import meter_identity
+            if self.receiver == "Gigatronics":
+                from Instruments.mwreflect_connection import meter_identity
 
-            if (
-                not PROLOGIX_IP
-                or not PROLOGIX_PORT
-                or not 1 <= PROLOGIX_PORT <= 65535
-                or GIGATRONICS_ADDRESS is None
-                or not 0 <= GIGATRONICS_ADDRESS <= 30
-            ):
-                raise ValueError("Configure the Gigatronics in active.ini.")
-            meter_identity(PROLOGIX_IP, PROLOGIX_PORT, GIGATRONICS_ADDRESS)
-        except Exception as error:
-            errors["Gigatronics"] = str(error)
-        try:
-            from Instruments.gds3504_eth import GDS3504
+                if (
+                    not PROLOGIX_IP
+                    or not PROLOGIX_PORT
+                    or not 1 <= PROLOGIX_PORT <= 65535
+                    or GIGATRONICS_ADDRESS is None
+                    or not 0 <= GIGATRONICS_ADDRESS <= 30
+                ):
+                    self.error = (
+                        "Set prologix_ip, prologix_port and "
+                        f"gigatronics_address in {path}."
+                    )
+                    return
+                meter_identity(PROLOGIX_IP, PROLOGIX_PORT, GIGATRONICS_ADDRESS)
+            else:
+                from Instruments.gds3504_eth import GDS3504
 
-            if not GDS_IP or not 1 <= GDS_PORT <= 65535:
-                raise ValueError("Configure the scope in active.ini.")
-            with GDS3504(GDS_IP, GDS_PORT):
-                pass  # Opening the socket verifies the scope identity.
+                if not GDS_IP or not 1 <= GDS_PORT <= 65535:
+                    self.error = f"Set gds_ip and gds_port in {path}."
+                    return
+                with GDS3504(GDS_IP, GDS_PORT):
+                    pass  # Opening the socket verifies the scope identity.
         except Exception as error:
-            errors["Scope"] = str(error)
-        self.checked.emit(errors)
+            hint = (
+                "Check the Prologix connection and GPIB address."
+                if self.receiver == "Gigatronics"
+                else "Check the Ethernet cable and scope Socket Server."
+            )
+            self.error = f"{str(error) or type(error).__name__} {hint}"
+        else:
+            self.error = ""
 
 
 class SamplingSpinBox(qt6w.QDoubleSpinBox):
@@ -98,6 +116,9 @@ class ReflectionWindow(qt6w.QMainWindow):
         qt6w.QMainWindow.__init__(self, parent)
         self.setWindowTitle("MWreflect — resonator reflection")
         self.setGeometry(20, 20, 1500, 800)
+        self.checks = {name: ReceiverCheck(name) for name in POWER_LIMITS}
+        for check in self.checks.values():
+            check.finished.connect(self.set_receivers)
         self.worker = None
         self.calibration = None
         self.curve = None
@@ -192,24 +213,27 @@ class ReflectionWindow(qt6w.QMainWindow):
             return "Set Prologix IP and GPIB address in active.ini."
         return ""
 
-    def set_receivers(self, errors):
+    @qt6c.Slot()
+    def set_receivers(self):
+        """Enable identified receivers without changing a selection in use."""
         combo = self.measurement_combo
-        combo.setPlaceholderText(
-            "No receiver found. Check the cable and Socket Server, then "
-            "reopen MWreflect from the folder containing active.ini "
-            f"(currently {Path.cwd()})."
-        )
         first = -1
         for i in range(combo.count()):
-            name = combo.itemData(i)
+            error = self.checks[combo.itemData(i)].error
             item = combo.model().item(i)
-            item.setEnabled(name not in errors)
-            item.setToolTip(errors.get(name, ""))
+            item.setEnabled(error == "")
+            item.setToolTip(error or "")
+            if self.calibration is not None:
+                self.calibration.stage.model().item(i).setEnabled(error == "")
             if item.isEnabled() and first < 0:
                 first = i
-        with qt6c.QSignalBlocker(combo):
+        if combo.currentIndex() >= 0:
+            return
+        if first >= 0:
             combo.setCurrentIndex(first)
-        self.on_setup_change()
+        elif all(check.error is not None for check in self.checks.values()):
+            combo.setPlaceholderText("No receiver found.")
+            self.on_setup_change()
 
     def on_setup_change(self):
         scope = self.measurement_combo.currentData() == "Scope"
@@ -472,7 +496,11 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.statusBar().showMessage(f"Saved {destination}", 5000)
 
     def on_calibrate(self):
-        if self.worker is not None or self.repeating:
+        if (
+            self.worker is not None
+            or self.repeating
+            or self.measurement_combo.currentIndex() < 0
+        ):
             return
         if self.calibration is None:
             from Instruments.mwreflect_calibration import CalibrationDialog
@@ -752,6 +780,28 @@ class ReflectionWindow(qt6w.QMainWindow):
 
     def regen_plots(self):
         """Redraw sweep history and mark the last complete trace's minimum."""
+        rf_path = self.rf_path_combo.currentData()
+        measurement = self.measurement_combo.currentData()
+        traces = [
+            data
+            for data in self.traces
+            if data.get_prop("acq_params")["rf_path"] == rf_path
+            and data.get_prop("acq_params")["measurement"] == measurement
+            and (
+                not self.calibrated
+                or (
+                    self.curve is not None
+                    and data.get_prop("acq_params").get("calibration_sha256")
+                    == self.curve.file_sha256
+                )
+            )
+        ]
+        label = "Reflected power / dBm"
+        if measurement == "Scope" and not self.calibrated:
+            label = "Detector voltage (polarity corrected) / mV"
+        elif rf_path == "Direct":
+            label = "Source power / dBm"
+        self.axes.set_ylabel(label, color="white")
         self.axes.grid(self.grid_cb.isChecked())
         self.minimum_marker.set_data([], [])
         self.minimum_text.set_text("")
@@ -770,8 +820,8 @@ class ReflectionWindow(qt6w.QMainWindow):
                 self.data is not None
                 and self.data.get_prop("status") == "in_progress"
             )
-            for index, data in enumerate(self.traces):
-                line = self.trace_lines[index - len(self.traces)]
+            for index, data in enumerate(traces):
+                line = self.trace_lines[index - len(traces)]
                 stride = (
                     ceil(len(data.data) / LIVE_PLOT_POINTS) if preview else 1
                 )
@@ -793,7 +843,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.axes.autoscale_view(scalex=False)
             # {{{ Partial traces remain visible, but only a complete sweep
             #     provides the displayed minimum.
-            for data in reversed(self.traces):
+            for data in reversed(traces):
                 if data.get_prop("status") != "complete":
                     continue
                 index = data.data.argmin()
@@ -1176,11 +1226,7 @@ class ReflectionWindow(qt6w.QMainWindow):
 
     def create_status_bar(self):
         """Add the acquisition status, elapsed time, and point count."""
-        self.status_text = qt6w.QLabel(
-            "Enter frequency limits and power to acquire."
-            if PROLOGIX_IP and GIGATRONICS_ADDRESS is not None
-            else "Set Prologix IP and GPIB address in active.ini."
-        )
+        self.status_text = qt6w.QLabel()
         self.status_text.setWordWrap(True)
         self.statusBar().addWidget(self.status_text, 1)
         self.elapsed_text = qt6w.QLabel("Sweep: —")
@@ -1209,18 +1255,18 @@ def main():
     app = qt6w.QApplication(sys.argv)
     # {{{ Like MWtune, main owns the source for the window's lifetime.
     #     Importing HIDAPI here also keeps its macOS run loop alive.
+    #     Release USB before waiting for a slow receiver connection.
     from Instruments.minicircuits_ssg import MiniCircuitsSSG
 
-    with MiniCircuitsSSG() as source:
+    with ExitStack() as probes, MiniCircuitsSSG() as source:
         tunwin = ReflectionWindow(source)
-        check = ReceiverCheck()
-        check.checked.connect(tunwin.set_receivers)
         tunwin.show()
-        check.start()
+        for check in tunwin.checks.values():
+            probes.callback(check.wait)
+            check.start()
         try:
             app.exec()
         finally:
-            check.wait()
             # Never release USB while a worker still uses it.
             for window in (tunwin, tunwin.calibration):
                 if window is not None and window.worker is not None:

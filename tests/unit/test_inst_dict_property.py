@@ -15,8 +15,10 @@ instruments_pkg.__path__ = [
 ]
 hp_module = types.ModuleType("Instruments.HP6623A")
 
+
 class StubHP6623A:
     pass
+
 
 hp_module.HP6623A = StubHP6623A
 with mock.patch.dict(
