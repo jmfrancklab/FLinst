@@ -731,6 +731,58 @@ class TestReflectionWorker(unittest.TestCase):
         self.assertEqual(scope.volts_per_div, 0.01)
         self.assertEqual(data.get_prop("rf_status"), "off")
 
+    def test_detector_stop_during_ranging_and_maximum_scale(self):
+        scope = self.scope_fixture()
+        reference = mock.Mock()
+        reference.get_prop.side_effect = {
+            "source_identification": {"model": "SSG-5N9G-RC", "serial": "123"},
+            "status": "complete",
+        }.get
+        reference.getaxis.side_effect = {
+            "frequency": [5e9, 9e9],
+            "source_power": [-10, 0],
+        }.get
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                self.events.clear()
+                self.powers = iter([-1, -30000, -30000])
+                worker = module.CalibrationWorker(
+                    self.source,
+                    -10,
+                    0,
+                    10,
+                    reference=reference,
+                    points=2,
+                    settling_ms=0,
+                    gds_ip="mock",
+                    gds_port=3002,
+                    volts_per_div=2,
+                )
+                self.hook = lambda event: (
+                    worker.stop()
+                    if cancel
+                    and event[0] == "capture"
+                    and scope.volts_per_div == 5
+                    else None
+                )
+                results = []
+                worker.result.connect(results.append, qt6c.Qt.DirectConnection)
+                worker.start()
+                self.assertTrue(worker.wait(5000))
+                data = results[0]
+                self.assertEqual(data.get_prop("rf_status"), "off")
+                self.assertEqual(
+                    data.get_prop("status"), "canceled" if cancel else "error"
+                )
+                self.assertEqual(
+                    data.get_prop("acq_params")["volts_per_div"], 2
+                )
+                self.assertEqual(np.isfinite(data.data).sum(), 1)
+                if not cancel:
+                    self.assertIn(
+                        "Maximum scale reached", data.get_prop("errors")
+                    )
+
     def test_extended_scope_memory_averages_requested_window(self):
         scope = self.scope_fixture()
         trace = nddata(np.full(25000, 0.03), "t")

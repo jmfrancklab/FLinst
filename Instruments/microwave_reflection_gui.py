@@ -1011,8 +1011,9 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.scope_scale.addItem(f"{value:g} V/div", value)
         self.scope_scale.setCurrentIndex(2)
         self.scope_scale.setToolTip(
-            "Raw sweeps start here and increase V/div only on clipping. "
-            "Calibration and calibrated power use a fixed scale."
+            "Raw sweeps and detector calibration start here and widen on "
+            "clipping. Calibration restarts at the wider scale. Calibrated "
+            "power uses the saved scale."
         )
         self.scope_offset = qt6w.QDoubleSpinBox()
         self.scope_offset.setRange(-0.5, 0.5)

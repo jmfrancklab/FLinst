@@ -354,11 +354,11 @@ class ReflectionWorker(qt6c.QThread):
             #     Commit a point only after both the reading and status pass.
             published = 0
             last_progress = monotonic()
-            for level, index in np.ndindex(
-                len(self.powers), len(self.frequencies)
-            ):
+            repeats = 3 if self.calibration else 1
+            while count < data.data.size:
                 if self.cancel.is_set():
                     break
+                level, index = divmod(count // repeats, len(self.frequencies))
                 if index == 0:
                     source.power = self.powers[level]
                     readback = source.power
@@ -387,13 +387,13 @@ class ReflectionWorker(qt6c.QThread):
                     source.rf = True
                 if self.cancel.wait(self.settings["settling_ms"] / 1000):
                     break
-                for repeat in range(3 if self.calibration else 1):
+                for repeat in range(repeats):
                     if self.cancel.is_set():
                         return
                     if scope is not None:
-                        # {{{ Retry only clipped raw voltage at this frequency.
-                        #     Verify the waveform settings before deciding
-                        #     whether a new acquisition is appropriate.
+                        # {{{ Find an unclipped range at this frequency.
+                        #     Calibrated sweeps require the saved scale.
+                        previous_scale = scale
                         while True:
                             trace = scope.waveform()
                             header = trace.get_prop("waveform_header")
@@ -418,17 +418,15 @@ class ReflectionWorker(qt6c.QThread):
                                 break
                             if self.cancel.is_set():
                                 return
-                            if scales is None or scale == SCOPE_SCALES[-1]:
+                            if (
+                                self.curve is not None
+                                or scale == SCOPE_SCALES[-1]
+                            ):
                                 if self.curve is not None:
                                     hint = (
                                         "Lower the source power within the "
                                         "calibration range or recalibrate "
                                         "at a larger V/div."
-                                    )
-                                elif self.calibration:
-                                    hint = (
-                                        "Increase Voltage scale in Settings "
-                                        "and repeat the detector stage."
                                     )
                                 else:
                                     hint = (
@@ -473,12 +471,36 @@ class ReflectionWorker(qt6c.QThread):
                             )
                         if scales is not None:
                             scales[index] = scale
+                        # {{{ Keep one scale for the entire detector grid.
+                        #     Resolve multiple clips here before restarting.
+                        if self.calibration and scale != previous_scale:
+                            if self.cancel.is_set():
+                                return
+                            restart = count > 0
+                            if restart:
+                                source.rf = False
+                                data.data.fill(np.nan)
+                                count = 0
+                                self.readings.emit(0)
+                            params = data.get_prop("acq_params")
+                            params["volts_per_div"] = scale
+                            self.ranging.emit(
+                                f"Acquiring detector at {scale:g} V/div "
+                                "from the first point after clipping."
+                            )
+                            if restart:
+                                break
+                        # }}}
                     else:
                         meter.write("TR2")
                         value = meter.read_power()
                         if not np.isfinite(value) or value in (-999.9, 9e40):
                             raise ValueError(
-                                f"Invalid Gigatronics power: {value!r}"
+                                f"Invalid Gigatronics reading ({value:g}) "
+                                f"at {frequency / 1e9:.9g} GHz, source "
+                                f"{self.powers[level]:g} dBm. Check sensor A "
+                                "and the RF path. With RF off, zero the "
+                                "sensor in place before retrying."
                             )
                         self.check_meter(meter)
                     data.data[
@@ -601,6 +623,7 @@ class CalibrationWorker(ReflectionWorker):
 
     calibration = True
     readings = qt6c.Signal(int)
+    ranging = qt6c.Signal(str)
 
     def __init__(
         self,

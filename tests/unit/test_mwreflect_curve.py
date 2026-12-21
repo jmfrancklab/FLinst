@@ -83,6 +83,14 @@ class TestDetectorCalibration(unittest.TestCase):
                 )
                 self.assertTrue(np.isnan(invalid).all())
 
+    def test_repeat_mean_roundoff_at_coverage_boundary(self):
+        self.det.data[-1, 1] = -99.99999999999997
+        curve = DetectorCalibration(self.ref, self.det)
+        self.assertAlmostEqual(
+            curve.power_dBm(7e9, self.det.data[-1, 1, 0]), 10 * np.log10(32)
+        )
+        self.assertTrue(np.isnan(curve.power_dBm(7e9, -100.000001)))
+
     def test_scatter_linear_averaging_and_ambiguous_repeat_ranges(self):
         self.ref.data[0, 0] = 10 * np.log10([0.1, 0.3, 0.5])
         self.det.data[0, 0] = [-0.8, -1, -1.2]

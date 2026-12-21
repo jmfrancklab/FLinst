@@ -126,7 +126,8 @@ class CalibrationDialog(qt6w.QDialog):
             self.instructions.setText(
                 "With RF off, replace the Gigatronics sensor with the HP 423A "
                 "at the same RF cable endpoint. Connect its output to the "
-                "scope. Acquire Detector uses the scope settings in MWreflect."
+                "scope. Clipping widens the selected V/div and restarts "
+                "the detector stage at one scale."
             )
             self.start_button.setText("Acquire Detector")
             self.save_button.setText("Save Paired Data…")
@@ -225,6 +226,7 @@ class CalibrationDialog(qt6w.QDialog):
         self.progress.setValue(0)
         self.status.setText(f"Acquiring {self.stage.currentText()}…")
         worker.readings.connect(self.progress.setValue)
+        worker.ranging.connect(self.status.setText)
         worker.result.connect(self.set_readings)
         worker.failed.connect(self.status.setText)
         worker.finished.connect(self.on_finished)
@@ -283,10 +285,15 @@ class CalibrationDialog(qt6w.QDialog):
         count = int(np.isfinite(raw.data).sum())
         self.progress.setRange(0, raw.data.size)
         self.progress.setValue(count)
-        self.status.setText(
+        message = (
             f"{raw.get_prop('status').capitalize()} · {count} / "
             f"{raw.data.size} readings · RF {raw.get_prop('rf_status')}"
         )
+        if self.detector:
+            message += (
+                f" · {raw.get_prop('acq_params')['volts_per_div']:g} V/div"
+            )
+        self.status.setText(message)
 
     def inspect(self):
         if self.raw is None:

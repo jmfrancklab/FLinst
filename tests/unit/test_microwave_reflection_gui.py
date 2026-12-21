@@ -467,6 +467,21 @@ class TestReflectionGUI(unittest.TestCase):
             dialog.save_button.click()
         self.assertEqual(path.read_bytes(), before)
 
+    def test_reference_invalid_first_reading_reports_source_settings(self):
+        dialog = self.open_reference()
+        dialog.start_power.setText("-50")
+        dialog.stop_power.setText("-49")
+        self.bench.powers = iter(["+9.0000E+40"])
+        dialog.start_button.click()
+        self.wait_until(lambda: dialog.worker is None)
+        self.assertIn("5 GHz", dialog.status.text())
+        self.assertIn("-50 dBm", dialog.status.text())
+        self.assertIn("9e+40", dialog.status.text())
+        self.assertIn("RF off", dialog.status.text())
+        self.assertTrue(np.isnan(dialog.raw.data).all())
+        self.assertEqual(dialog.raw.get_prop("rf_status"), "off")
+        self.assertEqual(self.bench.events.count(("write", "TR2")), 1)
+
     def test_reference_partial_triplet_cancel_failure_save_and_reload(self):
         dialog = self.open_reference()
         path = pathlib.Path(self.directory.name) / "partial.h5"
@@ -665,23 +680,40 @@ class TestReflectionGUI(unittest.TestCase):
         dialog.stage.setCurrentIndex(0)
         self.assertIs(dialog.raw, reference)
         dialog.stage.setCurrentIndex(1)
-        self.bench.powers = iter(["-1", "-2", "-3"])
-        capture = scope.waveform.side_effect
-
-        def clip():
-            waveform = capture()
-            waveform.set_prop("clipped", scope.waveform.call_count == 20)
-            return waveform
-
-        scope.waveform.side_effect = clip
+        # {{{ Clip during the second power level. The wider range must
+        #     apply to every reading, including the first power level.
+        self.bench.powers = iter(
+            [-1] * 10 + [-160, -160, -160] + [-2] * 9 + [-160] * 9
+        )
+        self.bench.events.clear()
         dialog.start_button.click()
         self.wait_until(lambda: dialog.worker is None)
-        self.assertEqual(np.isfinite(dialog.raw.data).sum(), 1)
+        self.assertEqual(dialog.raw.get_prop("status"), "complete")
         self.assertEqual(dialog.raw.get_prop("rf_status"), "off")
-        self.assertIn("clipped", dialog.status.text())
-        self.assertEqual(scope.waveform.call_count, 20)
-        self.assertEqual(scope.volts_per_div, 0.01)
+        self.assertEqual(
+            dialog.raw.get_prop("acq_params")["volts_per_div"], 0.05
+        )
+        self.assertIn("0.05 V/div", dialog.status.text())
+        self.assertEqual(dialog.progress.value(), 18)
+        np.testing.assert_allclose(dialog.raw.data[0], -2)
+        np.testing.assert_allclose(dialog.raw.data[1], -160)
+        self.assertEqual(
+            [e[1] for e in self.bench.events if e[0] == "power"],
+            [-10, -9, -10, -9],
+        )
+        self.assertEqual(
+            [e[1] for e in self.bench.events if e[0] == "rf"],
+            [True, False, True, False],
+        )
         self.assertIs(dialog.records["reference"][0], reference)
+        with mock.patch.object(self.window, "output_path", return_value=path):
+            dialog.save_button.click()
+        saved = nddata_hdf5(
+            f"{path.name}/detector_readings", directory=self.directory.name
+        )
+        self.assertEqual(saved.get_prop("acq_params")["volts_per_div"], 0.05)
+        np.testing.assert_array_equal(saved.data, dialog.raw.data)
+        # }}}
 
     def test_reference_invalid_settings_open_no_measurement_connection(self):
         dialog = self.open_reference()
@@ -718,7 +750,8 @@ class TestReflectionGUI(unittest.TestCase):
         with mock.patch.object(self.window, "output_path", return_value=path):
             dialog.save_button.click()
         dialog.stage.setCurrentIndex(1)
-        self.bench.powers = iter(["-1"] * 9 + ["-3"] * 9)
+        # A clipped first capture must never enter the saved curve.
+        self.bench.powers = iter([-60] + [-1] * 9 + [-3] * 9)
         dialog.start_button.click()
         self.wait_until(lambda: dialog.worker is None)
         path = path.with_name("calibration.h5")
@@ -747,7 +780,7 @@ class TestReflectionGUI(unittest.TestCase):
             w.load_curve_button.click()
         self.assertIn("3/3 valid frequencies", w.coverage_text.text())
         self.assertEqual(w.scope_channel.currentText(), "CH1")
-        self.assertEqual(w.scope_scale.currentData(), 0.01)
+        self.assertEqual(w.scope_scale.currentData(), 0.02)
         self.assertFalse(w.scope_scale.isEnabled())
         self.assertFalse(w.draw_button.isEnabled())
         w.confirm_detector.click()

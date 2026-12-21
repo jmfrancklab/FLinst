@@ -48,9 +48,9 @@ retries, select the wider scale shown in the status line.
 
 Clipping at 5 V/div, invalid records, and communication errors end the sweep
 and retain completed points. Reduce source power or adjust **Vertical offset**
-if clipping persists. Calibration and calibrated power use a fixed scale and
-stop on the first clip. For calibrated power, reduce source power within
-calibration coverage or repeat calibration at a larger V/div.
+if clipping persists. **Calibrated power** uses the saved scale and stops
+on the first clip. Reduce source power within calibration coverage or
+repeat calibration at a larger V/div.
 A settings mismatch reports the requested and measured timebase, voltage
 scale, or offset. Check the indicated setting and let MWreflect configure
 the scope on retry. Extra acquisition memory outside the requested time
@@ -95,10 +95,19 @@ Select **Scope — HP 423A detector**. With RF off, replace the Gigatronics
 sensor with the detector at the same RF cable endpoint and connect the
 detector output to the scope. Click **Acquire Detector** to replay the saved
 grid. The source model and serial must match. Each cell records three fresh
-waveform means with the scope settings selected in the main window.
+waveform means.
+
+The detector stage starts at the selected **Voltage scale**. If a waveform
+clips, MWreflect widens the scale until a fresh capture at that point fits.
+If any readings were already accepted, it turns RF off, clears the detector
+grid, and starts again at the lowest power and first frequency. The saved
+Gigatronics reference stays intact. The status line shows the new scale.
+All retained detector readings use one scale, which is saved and restored
+for calibrated sweeps. Start near the expected scale to avoid long repeats.
+Clipping at 5 V/div stops acquisition and retains the last partial grid.
+
 **Save Paired Data…** writes both stages to HDF5. The detector readings,
-mean, and sample standard deviation are in mV. Clipping ends the sweep
-and preserves the readings acquired before it.
+mean, and sample standard deviation are in mV.
 
 Use **Close**, **Esc**, or the window close control to return to MWreflect.
 During acquisition, closing requests Stop and waits for instrument cleanup.
@@ -203,7 +212,7 @@ addresses on your bench. Only the receiver you plan to use needs an entry.
 
 ```ini
 [network_params]
-prologix_ip = 192.168.0.162
+prologix_ip = 192.168.0.168
 prologix_port = 1234
 gigatronics_address = 7
 gds_ip = 192.168.0.195

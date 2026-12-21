@@ -166,9 +166,11 @@ class DetectorCalibration:
                 continue
             lo = hi if hz == freq[hi] else hi - 1
             mw = []
+            # Allow roundoff from averaging the three endpoint readings.
+            tol = 4 * np.finfo(float).eps * abs(mv)
             for j in range(lo, hi + 1):
                 lower, upper = self.coverage.data[j]
-                if not lower <= mv <= upper:
+                if not lower - tol <= mv <= upper + tol:
                     break
                 mw.append(
                     np.interp(
