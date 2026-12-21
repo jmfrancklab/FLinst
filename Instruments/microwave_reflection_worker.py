@@ -228,6 +228,7 @@ class ReflectionWorker(qt6c.QThread):
         rf_status = "not_connected"
         started = monotonic()
         converted = scales = None
+        curves = self.curve.by_scale if self.curve is not None else None
         try:
             if self.curve is not None:
                 converted = np.full(len(self.frequencies), np.nan)
@@ -315,9 +316,13 @@ class ReflectionWorker(qt6c.QThread):
                             "from calibration."
                         )
                 scale = self.settings["volts_per_div"]
+                ranges = SCOPE_SCALES
+                if self.curve is not None:
+                    ranges = sorted(curves) if curves else (scale,)
                 offset = self.settings["offset_V"]
-                timebase = self.settings["observation_ms"] / 10000
-                if not self.calibration and self.curve is None:
+                observation_ms = self.settings["observation_ms"]
+                timebase = observation_ms / 10000
+                if not self.calibration and (self.curve is None or curves):
                     scales = np.empty(len(self.frequencies))
                 scope.configure(scale, offset, timebase)
             else:
@@ -395,8 +400,9 @@ class ReflectionWorker(qt6c.QThread):
                         return
                     if scope is not None:
                         # {{{ Find an unclipped range at this frequency.
-                        #     Calibrated sweeps require the saved scale.
+                        #     A calibration can use only its measured scales.
                         previous_scale = scale
+                        tried = set()
                         while True:
                             trace = scope.waveform()
                             header = trace.get_prop("waveform_header")
@@ -417,14 +423,71 @@ class ReflectionWorker(qt6c.QThread):
                                         "scale, and offset. Retry without "
                                         "changing the front panel."
                                     )
-                            if not trace.get_prop("clipped"):
-                                break
+                            clipped = trace.get_prop("clipped")
+                            step = 1
+                            if not clipped:
+                                # {{{ Average the centered time window.
+                                #     The scope may return extra memory.
+                                interval_ms = 1000 * float(
+                                    header["Sampling Period"]
+                                )
+                                samples = round(observation_ms / interval_ms)
+                                if not 1 <= samples <= len(trace.data):
+                                    raise ValueError(
+                                        f"Cannot average {observation_ms:g} "
+                                        f"ms at {frequency / 1e9:.9g} GHz. "
+                                        "Check the scope timebase and "
+                                        "record length, then retry."
+                                    )
+                                start = (len(trace.data) - samples) // 2
+                                value = (
+                                    1000
+                                    * trace.data[
+                                        start : start + samples
+                                    ].mean()
+                                )
+                                # }}}
+                                if not np.isfinite(value):
+                                    raise ValueError(
+                                        "Invalid detector voltage. Check "
+                                        "the channel for a stable DC trace."
+                                    )
+                                if not curves:
+                                    break
+                                curve = curves[scale]
+                                converted[index] = curve.power_dBm(
+                                    frequency, value
+                                )
+                                if np.isfinite(converted[index]):
+                                    break
+                                # {{{ Recheck a weak signal at a finer scale.
+                                #     Never oscillate across a coverage gap.
+                                freq = curve.coverage.getaxis("frequency")
+                                hi = np.searchsorted(freq, frequency)
+                                lo = hi if freq[hi] == frequency else hi - 1
+                                bounds = curve.coverage.data[lo : hi + 1]
+                                if not np.isfinite(bounds).all():
+                                    break
+                                if value * curve.polarity < max(bounds[:, 0]):
+                                    step = -1
+                                # }}}
                             if self.cancel.is_set():
                                 return
-                            if (
-                                self.curve is not None
-                                or scale == SCOPE_SCALES[-1]
+                            tried.add(scale)
+                            if step > 0:
+                                target = next(
+                                    (v for v in ranges if v > scale), None
+                                )
+                            else:
+                                target = next(
+                                    (v for v in reversed(ranges) if v < scale),
+                                    None,
+                                )
+                            if target is None or (
+                                not clipped and target in tried
                             ):
+                                if not clipped:
+                                    break
                                 if self.curve is not None:
                                     hint = (
                                         "Lower the source power within the "
@@ -441,7 +504,7 @@ class ReflectionWorker(qt6c.QThread):
                                     f"clipped at {frequency / 1e9:.9g} GHz "
                                     f"({scale:g} V/div). {hint}"
                                 )
-                            scale = next(v for v in SCOPE_SCALES if v > scale)
+                            scale = target
                             scope.volts_per_div = scale
                             if self.cancel.is_set():
                                 return
@@ -449,29 +512,6 @@ class ReflectionWorker(qt6c.QThread):
                             if self.cancel.is_set():
                                 return
                         # }}}
-                        # {{{ The scope can return more than ten divisions
-                        #     of memory. Average the centered time window.
-                        interval_ms = 1000 * float(header["Sampling Period"])
-                        observation_ms = self.settings["observation_ms"]
-                        samples = round(observation_ms / interval_ms)
-                        if not 1 <= samples <= len(trace.data):
-                            raise ValueError(
-                                f"Cannot average {observation_ms:g} ms at "
-                                f"{frequency / 1e9:.9g} GHz: received "
-                                f"{len(trace.data)} samples spaced "
-                                f"{interval_ms:g} ms apart. Check the scope "
-                                "timebase and record length, then retry."
-                            )
-                        start = (len(trace.data) - samples) // 2
-                        value = (
-                            1000 * trace.data[start : start + samples].mean()
-                        )
-                        # }}}
-                        if not np.isfinite(value):
-                            raise ValueError(
-                                "Invalid detector voltage. Check the selected "
-                                "scope channel for a stable DC trace."
-                            )
                         if scales is not None:
                             scales[index] = scale
                         # {{{ Keep one scale within each detector region.
@@ -513,7 +553,7 @@ class ReflectionWorker(qt6c.QThread):
                     count += 1
                     if self.calibration:
                         self.readings.emit(self.reading_offset + count)
-                    elif converted is not None:
+                    elif converted is not None and not curves:
                         converted[index] = self.curve.power_dBm(
                             frequency, value
                         )

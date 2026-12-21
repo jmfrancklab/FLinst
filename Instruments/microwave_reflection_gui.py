@@ -208,7 +208,10 @@ class ReflectionWindow(qt6w.QMainWindow):
             if self.calibrated:
                 if self.curve is None:
                     return "Load a saved HP 423A calibration."
-                if not self.confirm_detector.isChecked():
+                if (
+                    self.curve.detector_id
+                    and not self.confirm_detector.isChecked()
+                ):
                     return "Confirm the connected detector ID in Settings."
         elif not PROLOGIX_IP or GIGATRONICS_ADDRESS is None:
             return "Set Prologix IP and GPIB address in active.ini."
@@ -242,7 +245,9 @@ class ReflectionWindow(qt6w.QMainWindow):
         calibrated = self.calibrated
         for control in (self.load_curve_button, self.coverage_text):
             control.setVisible(calibrated)
-        self.confirm_detector.setVisible(calibrated and self.curve is not None)
+        self.confirm_detector.setVisible(
+            bool(calibrated and self.curve and self.curve.detector_id)
+        )
         if not calibrated:
             self.confirm_detector.setChecked(False)
         for field in (*self.scope_choices.values(), self.scope_offset):
@@ -252,6 +257,10 @@ class ReflectionWindow(qt6w.QMainWindow):
             for key, field in self.scope_choices.items():
                 field.setCurrentIndex(field.findData(float(params[key])))
             self.scope_offset.setValue(params["offset_V"])
+        self.scope_box.layout().setRowVisible(
+            self.scope_scale,
+            not (calibrated and self.curve and self.curve.by_scale),
+        )
         measurement = self.measurement_combo.currentData()
         self.calibration_button.setVisible(measurement is not None)
         if measurement is not None:
@@ -282,7 +291,11 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.setup_summary.setText(
                 self.setup_summary.text()
                 + "  ·  Calibrated dBm"
-                + (f" ({self.curve.detector_id})" if self.curve else "")
+                + (
+                    f" ({self.curve.detector_id})"
+                    if self.curve and self.curve.detector_id
+                    else ""
+                )
             )
         self.regen_plots()
         self.on_textchange()
@@ -535,6 +548,9 @@ class ReflectionWindow(qt6w.QMainWindow):
                     field.findData(float(params[key])) < 0
                     for key, field in self.scope_choices.items()
                 )
+                or any(
+                    scale not in SCOPE_SCALES for scale in curve.by_scale or ()
+                )
                 or not self.scope_offset.minimum()
                 <= offset
                 <= self.scope_offset.maximum()
@@ -550,14 +566,22 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.confirm_detector.setText(
             f"Connected detector: {curve.detector_id}"
         )
-        covered = np.isfinite(curve.coverage.data[:, 0])
-        freq = curve.coverage.getaxis("frequency")[covered] / 1e9
-        bounds = curve.coverage.data[covered]
+        if curve.by_scale:
+            scales = sorted(curve.by_scale)
+            summary = (
+                f"Auto · {len(scales)} scales, "
+                f"{1000 * scales[0]:g}–{1000 * scales[-1]:g} mV/div"
+            )
+        else:
+            covered = np.isfinite(curve.coverage.data[:, 0])
+            bounds = curve.coverage.data[covered]
+            summary = (
+                f"{sum(covered)}/{len(covered)} valid frequencies. "
+                f"{bounds[:, 0].min():g}–{bounds[:, 1].max():g} mV."
+            )
         self.coverage_text.setText(
-            f"{Path(filename).name} · CH{params['channel']}\n"
-            f"{sum(covered)}/{len(covered)} valid frequencies, "
-            f"{freq[0]:g}–{freq[-1]:g} GHz. Voltage limits across curves: "
-            f"{bounds[:, 0].min():g}–{bounds[:, 1].max():g} mV."
+            f"{Path(filename).name} · CH{params['channel']} · 5–9 GHz\n"
+            + summary
         )
         self.on_setup_change()
 
@@ -609,7 +633,11 @@ class ReflectionWindow(qt6w.QMainWindow):
                 curve=self.curve if self.calibrated else None,
                 detector_id=(
                     self.curve.detector_id
-                    if self.calibrated and self.confirm_detector.isChecked()
+                    if self.calibrated
+                    and (
+                        not self.curve.detector_id
+                        or self.confirm_detector.isChecked()
+                    )
                     else None
                 ),
                 points=int(self.spinbox_points.value()),
@@ -781,7 +809,9 @@ class ReflectionWindow(qt6w.QMainWindow):
             scales = self.data.get_prop("scope_volts_per_div")
             if scales is not None and count:
                 initial = self.data.get_prop("acq_params")["volts_per_div"]
-                if scales[-1] > initial:
+                if self.data.get_prop("power_dBm") is not None:
+                    message += f" Last scale: {scales[-1]:g} V/div."
+                elif scales[-1] > initial:
                     message += f" Scale widened to {scales[-1]:g} V/div."
             self.status_text.setText(message)
         if (

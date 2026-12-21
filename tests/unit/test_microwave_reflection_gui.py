@@ -732,7 +732,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.bench.events.clear()
         return dialog, self.bench.scope_fixture()
 
-    def test_detector_regions_overlap_and_save_independently(self):
+    def test_detector_regions_load_and_sweep_without_a_label(self):
         from Instruments.mwreflect_calibration import CurveReview
         from Instruments.mwreflect_curve import DetectorCalibration
 
@@ -752,29 +752,25 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(dialog.records["reference"][0].data.shape, (5, 3, 3))
         review = CurveReview(dialog)
         self.assertEqual(review.region.count(), 3)
-        review.identity.setText("HP-test")
+        self.assertTrue(review.save_button.isEnabled())
+        folder = pathlib.Path(self.directory.name)
+        pairs, saved = folder / "pairs.h5", folder / "saved.h5"
         with mock.patch.object(
-            qt6w.QFileDialog,
-            "getExistingDirectory",
-            return_value=self.directory.name,
+            self.window, "output_path", side_effect=[pairs, saved]
         ):
             dialog.save_button.click()
             review.save_button.click()
         review.close()
-        for kind in ("pairs", "calibrations"):
-            files = sorted(
-                pathlib.Path(self.directory.name).glob(f"HP423A_{kind}_*/*.h5")
-            )
-            self.assertEqual(len(files), 3, dialog.status.text())
-            for path, scale, levels, first in zip(
-                files,
+        for path in (pairs, saved):
+            curves = DetectorCalibration.load(path)
+            self.assertFalse(curves.detector_id)
+            self.assertEqual(len(curves.regions), 3)
+            for curve, scale, levels, first in zip(
+                curves.regions,
                 [0.002, 0.005, 0.01],
                 [[-30, -25, -20], [-20, -15], [-15, -10]],
                 [-1, -6, -16],
             ):
-                curve = DetectorCalibration.load(
-                    path, allow_pair=kind == "pairs"
-                )
                 reference, detector = curve.raw
                 np.testing.assert_array_equal(reference.data[:, 0, 0], levels)
                 np.testing.assert_array_equal(detector.data[0], first)
@@ -793,6 +789,45 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(dialog.region.count(), 0)
         self.assertIsNone(dialog.raw)
         self.assertTrue(dialog.start_button.isEnabled())
+
+        dialog.close()
+        w = self.window
+        self.enter_settings()
+        w.spinbox_settling.setValue(0)
+        w.scope_display.setCurrentIndex(1)
+        scope.channel = 1
+        with mock.patch.object(
+            qt6w.QFileDialog, "getOpenFileName", return_value=(str(pairs), "")
+        ):
+            w.load_curve_button.click()
+        self.assertIn("3 scales", w.coverage_text.text())
+        self.assertTrue(w.draw_button.isEnabled())
+        # {{{ A clip, a dip, then a reading above the finer curve's range.
+        self.bench.powers = iter([-35, -35, -35, -2, -2, -3, -8, -17])
+        w.draw_button.click()
+        self.wait_until(lambda: w.worker is None)
+        np.testing.assert_allclose(
+            w.data.get_prop("power_dBm"), [-10, -25, -15]
+        )
+        np.testing.assert_allclose(
+            w.data.get_prop("scope_volts_per_div"), [0.01, 0.002, 0.005]
+        )
+        self.assertEqual(w.data.get_prop("rf_status"), "off")
+        # }}}
+        output = folder / "sweep.h5"
+        with mock.patch.object(w, "output_path", return_value=output):
+            w.save_file("data")
+        with h5py.File(output, "r") as h:
+            np.testing.assert_allclose(
+                h["scope_volts_per_div/sweep_001/data/data"][:],
+                [0.01, 0.002, 0.005],
+            )
+            np.testing.assert_allclose(
+                h["calibrated_power/sweep_001/data/data"][:], [-10, -25, -15]
+            )
+            self.assertEqual(
+                len(h[f"calibrations/{w.curve.file_sha256}/regions"]), 3
+            )
 
     def test_clip_retries_only_current_region_and_stop_keeps_curves(self):
         from Instruments.mwreflect_calibration import CurveReview
@@ -927,7 +962,10 @@ class TestReflectionGUI(unittest.TestCase):
         detector.set_prop("acq_params", params)
         detector.set_prop("scope_identification", scope.identification)
         w.curve = mock.Mock(
-            raw=(None, detector), file_sha256="test", detector_id="HP-test"
+            raw=(None, detector),
+            file_sha256="test",
+            detector_id="HP-test",
+            by_scale=None,
         )
         w.scope_display.setCurrentIndex(1)
         w.confirm_detector.click()

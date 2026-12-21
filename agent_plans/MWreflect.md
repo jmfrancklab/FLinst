@@ -48,8 +48,9 @@ retries, select the wider scale shown in the status line.
 
 Clipping at 5 V/div, invalid records, and communication errors end the sweep
 and retain completed points. Reduce source power or adjust **Vertical offset**
-if clipping persists. **Calibrated power** uses the saved scale and stops
-on the first clip. Reduce source power within calibration coverage or
+if clipping persists. **Calibrated power** retries on a wider calibrated
+scale when available. At the widest calibrated scale, clipping stops the
+sweep. Reduce source power within calibration coverage or
 repeat calibration at a larger V/div.
 A settings mismatch reports the requested and measured timebase, voltage
 scale, or offset. Check the indicated setting and let MWreflect configure
@@ -114,10 +115,10 @@ only the current region. Completed regions remain available after **Stop**
 or an error. Clipping at 5 V/div stops acquisition. Clear the checkbox to
 use one region starting at the selected **Voltage scale**.
 
-Use the region selector to inspect readings. **Save All Pairs…** creates a
-new folder with one HDF5 file per acquired region, including partial data.
-For one region, use **Save Paired Data…**. Each file contains the matching
-reference levels and detector readings, mean, and sample SD in mV.
+Use the region selector to inspect readings. **Save All Pairs…** saves
+one HDF5 file containing the matching reference and detector readings
+for each region, including any partial data. For a single region, use
+**Save Paired Data…**.
 
 Use **Close**, **Esc**, or the window close control to return to MWreflect.
 During acquisition, closing requests Stop and waits for instrument cleanup.
@@ -138,18 +139,11 @@ ties, or the measured repeat ranges of adjacent power levels overlap or
 touch on either axis, the entire frequency is flagged. Its points remain
 visible. The status line reports the reason and the usable frequency count.
 
-Enter the physical HP 423A serial number or a stable bench label and click
-**Save Calibration…**. The version 1 HDF5 file contains both raw stages with
-their instrument and scope settings, the measured voltage and mW knots with
-sample SDs, and the valid voltage interval and status at every frequency.
-At least one frequency must be usable to save a calibration.
-
-For multiple regions, select a region to review, enter the detector ID,
-and click **Save Valid Regions…**. The button shows how many regions
-qualify. Each qualifying region gets a separate version 1 file in a new
-folder. Filenames identify the actual scale and requested power range.
-Load the file covering the expected detector voltage for a live sweep.
-The sweep stays on that file's scale. No curves are joined across scales.
+**Save Calibration…** writes the usable regions to one file. A detector
+serial number or bench label is optional. Single-scale files retain the
+version 1 format. For multiple regions, MWreflect rebuilds curves from
+the original triplets in each `regions/NN` group. It pools both triplets
+at a shared endpoint only when the scope scale is the same.
 
 Conversion accepts signed detector mV. At a measured frequency it
 interpolates mW between neighboring voltage knots. Between frequencies it
@@ -161,16 +155,18 @@ outside the frequency grid returns NaN.
 ### Display calibrated power during a scope sweep
 
 In **Settings**, select **GDS-3504 + HP 423A** and set **Display** to
-**Calibrated power**. Choose **Load Calibration…** and open the versioned
-HDF5 file saved from **Review Curves…**. Check the physical detector ID
-against the displayed ID and select **Connected detector**. The panel shows
-the calibration's frequency coverage and the overall range of corrected mV.
-Individual frequency curves can have narrower voltage limits.
+**Calibrated power**. Choose **Load Calibration…** and open the paired
+data directly, including `HP423A_paired.h5`, or a saved calibration.
+Use the same physical detector. For labeled files, verify the ID and
+select **Connected detector**. Unlabeled files require no name or extra
+confirmation.
 
-**Re-Capture** and **Repeat** use the saved channel, scale, offset, timing,
-and polarity. MWreflect checks the connected scope identity and verifies
-the scope settings before enabling RF. A voltage outside calibration
-coverage leaves a gap in the dBm plot. The sweep continues and reports the
+During **Re-Capture** and **Repeat**, MWreflect retries the same frequency
+on another measured scale if the waveform clips or leaves the calibrated
+voltage range. It always takes a fresh reading after a scale change.
+A single-scale calibration stays on that scale. The app verifies
+the scope identity and settings before enabling RF. A voltage outside
+calibration coverage leaves a gap in the dBm plot. The sweep reports the
 number of affected points. A reflection minimum requires a complete sweep
 with valid power at every point. Direct measurements omit the marker.
 
@@ -411,10 +407,11 @@ configured value, not a queried sensor identification.
 A calibrated scope sweep also has `calibrated_power/sweep_NNN` (dBm) and
 `power_valid/sweep_NNN` (a Boolean mask) on the same frequency grid as the
 signed voltage in `sweep_NNN`. Uncovered power values are NaN. Each sweep
-records the confirmed detector ID and the calibration file's SHA-256 digest
+records the optional detector ID and the calibration file's SHA-256 digest
 in `acq_params`. Under `calibrations/<digest>`, the file includes the
-paired measurements, derived curves, and coverage needed to reproduce the
-conversion. Sweeps using the same calibration share one copy.
+paired measurements needed to reproduce the conversion. Multi-scale
+sweeps also save the V/div at each point in `scope_volts_per_div/sweep_NNN`.
+Sweeps using the same calibration share one copy.
 
 Example readback:
 

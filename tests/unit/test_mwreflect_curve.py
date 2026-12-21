@@ -129,19 +129,34 @@ class TestDetectorCalibration(unittest.TestCase):
         with self.assertRaises(ValueError):
             DetectorCalibration(self.ref, self.det)
 
+    def test_pool_same_scale_only_at_matching_reference(self):
+        regions = []
+        for idx in range(2):
+            ref, det = (
+                node["source_power", idx : idx + 2].C
+                for node in (self.ref, self.det)
+            )
+            if idx:
+                det.data[0] -= 0.2
+            regions.append(DetectorCalibration(ref, det))
+        curve = DetectorCalibration.from_regions(regions).by_scale[0.01]
+        np.testing.assert_allclose(curve.voltage.data[1], [3.1, 6.1, 9.1])
+        self.assertAlmostEqual(curve.power_dBm(5e9, -3.1), 10 * np.log10(3))
+        regions[1].raw[0].data[0, 0, 0] += 1
+        with self.assertRaisesRegex(ValueError, "shared reference"):
+            DetectorCalibration.from_regions(regions)
+
     def test_save_reload_and_reject_modified_curve(self):
         self.det.data[0, 1] = [-1, -2, -6]
         with TemporaryDirectory() as directory:
             path = Path(directory) / "paired.h5"
             for node in (self.ref, self.det):
                 node.hdf5_write(path.name, directory=directory)
-            with self.assertRaisesRegex(ValueError, "versioned"):
-                DetectorCalibration.load(path)
-            c = DetectorCalibration.load(path, allow_pair=True)
-            original = path.read_bytes()
-            with self.assertRaisesRegex(ValueError, "detector ID"):
-                c.save(path, " ")
-            self.assertEqual(path.read_bytes(), original)
+            c = DetectorCalibration.load(path)
+            self.assertTrue(c.file_sha256)
+            self.assertFalse(c.detector_id)
+            c.save(path, " ")
+            self.assertFalse(DetectorCalibration.load(path).detector_id)
             c.save(path, "D-123")
             loaded = DetectorCalibration.load(path)
             self.assertEqual(loaded.detector_id, "D-123")

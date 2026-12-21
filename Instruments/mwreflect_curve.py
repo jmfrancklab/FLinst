@@ -1,12 +1,13 @@
 """Frequency-dependent HP 423A calibration from paired direct measurements."""
 
+from copy import copy
 from hashlib import file_digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
-from pyspecdata import nddata, nddata_hdf5
+from pyspecdata import concat, nddata, nddata_hdf5
 
 
 # SINGLE_USE_EXCEPTION Shared by the calibration dialog and curve builder.
@@ -17,6 +18,9 @@ def repeat_statistics(raw):
 
 
 class DetectorCalibration:
+    regions = ()
+    by_scale = None
+
     def __init__(self, reference, detector):
         self.raw = reference, detector
         self.detector_id = ""
@@ -155,6 +159,8 @@ class DetectorCalibration:
 
     def power_dBm(self, frequency_Hz, voltage_mV):
         """Convert signed mV to dBm. Return NaN outside measured coverage."""
+        if self.regions:
+            raise ValueError("Select the calibration for the measured V/div.")
         freq = self.coverage.getaxis("frequency")
         f, v = np.broadcast_arrays(frequency_Hz, voltage_mV)
         v = self.polarity * v
@@ -184,8 +190,18 @@ class DetectorCalibration:
         return result[()] if result.ndim == 0 else result
 
     def hdf5_write(self, h5path, directory, detector_id):
-        if not detector_id or "Valid" not in self.reason:
-            raise ValueError("A detector ID and a valid curve are required.")
+        if self.regions:
+            for i, region in enumerate(self.regions, 1):
+                for node in region.raw:
+                    node.hdf5_write(
+                        f"{h5path}/regions/{i:02d}", directory=directory
+                    )
+            filename, _, group = h5path.partition("/")
+            with h5py.File(Path(directory) / filename, "r+") as file:
+                file[group or "/"].attrs["detector_id"] = detector_id
+            return
+        if "Valid" not in self.reason:
+            raise ValueError("A valid curve is required.")
         coverage = self.coverage.C.set_prop("detector_id", detector_id)
         for node in (*self.raw, self.power, self.voltage, coverage):
             node.hdf5_write(h5path, directory=directory)
@@ -198,23 +214,137 @@ class DetectorCalibration:
             (Path(directory) / path.name).replace(path)
         self.detector_id = detector_id
 
+    @staticmethod
+    def from_regions(regions):
+        """Pool shared knots only at equal gain. Keep the raw triplets."""
+        first = regions[0]
+        result = copy(first)
+        result.regions = regions
+        result.by_scale = {}
+        ref, det = first.raw
+        settings = det.get_prop("acq_params")
+        previous = None
+        for region in regions:
+            meter, scope = region.raw
+            params = scope.get_prop("acq_params")
+            scale = params["volts_per_div"]
+            if not (
+                meter.get_prop("source_identification")
+                == ref.get_prop("source_identification")
+                and meter.get_prop("meter_identification")
+                == ref.get_prop("meter_identification")
+                and scope.get_prop("scope_identification")
+                == det.get_prop("scope_identification")
+                and all(
+                    params[k] == settings[k]
+                    for k in (
+                        "channel",
+                        "offset_V",
+                        "detector_polarity",
+                        "observation_ms",
+                    )
+                )
+                and np.array_equal(
+                    meter.getaxis("frequency"), ref.getaxis("frequency")
+                )
+                and "Valid" in region.reason
+            ):
+                raise ValueError(
+                    "Incompatible regions. Check the scope and reference."
+                )
+            if previous is not None:
+                last = previous.raw[0]
+                if not (
+                    last.getaxis("source_power")[-1]
+                    == meter.getaxis("source_power")[0]
+                    and np.array_equal(last.data[-1], meter.data[0])
+                ):
+                    raise ValueError(
+                        "Calibration regions need a shared reference level."
+                    )
+            if scale not in result.by_scale:
+                result.by_scale[scale] = region
+            else:
+                # {{{ A clipping retry can put consecutive regions on the
+                #     same scale. Pool both triplets at the shared level.
+                left = result.by_scale[scale]
+                if (
+                    previous.raw[1].get_prop("acq_params")["volts_per_div"]
+                    != scale
+                ):
+                    raise ValueError(
+                        "Disjoint regions on the same scope scale."
+                    )
+                joined = copy(left)
+                shared = np.concatenate(
+                    (previous.raw[1].data[-1], scope.data[0]), axis=1
+                )
+                for key in ("power", "voltage"):
+                    start = getattr(left, key)
+                    end = getattr(region, key)
+                    node = concat(
+                        [start["source_power", :-1].C, end.C], "source_power"
+                    )
+                    node.set_error(
+                        np.vstack((start.get_error()[:-1], end.get_error()))
+                    )
+                    if key == "voltage":
+                        j = len(start.data) - 1
+                        node.data[j] = region.polarity * shared.mean(axis=1)
+                        node.get_error()[j] = shared.std(axis=1, ddof=1)
+                    setattr(joined, key, node)
+                joined.coverage = left.coverage.C
+                joined.coverage.data[:, 1] = region.coverage.data[:, 1]
+                signed = region.polarity * shared
+                bad = (
+                    np.isnan(region.coverage.data[:, 0])
+                    | (
+                        (region.polarity * previous.raw[1].data[-2]).max(
+                            axis=1
+                        )
+                        >= signed.min(axis=1)
+                    )
+                    | (
+                        signed.max(axis=1)
+                        >= (region.polarity * scope.data[1]).min(axis=1)
+                    )
+                )
+                joined.coverage.data[bad] = np.nan
+                result.by_scale[scale] = joined
+                # }}}
+            previous = region
+        return result
+
     @classmethod
     def load(cls, path, *, allow_pair=False):
-        """Validate saved curves against the raw data before using them."""
+        """Rebuild curves from the measured triplets before using them."""
         path = Path(path)
         with h5py.File(path, "r") as file:
             versioned = bool(
                 {"power_mW", "voltage_mV", "coverage"} & file.keys()
             )
-        if not versioned and not allow_pair:
-            raise ValueError("Select a versioned detector calibration.")
-        reference, detector = (
-            nddata_hdf5(
-                f"{path.name}/{stage}_readings", directory=str(path.parent)
+            groups = sorted(file.get("regions", {}))
+            label = file.attrs.get("detector_id", "")
+            if (
+                not groups
+                and not {"reference_readings", "detector_readings"}
+                <= file.keys()
+            ):
+                raise ValueError(
+                    "Select paired HP 423A data or a detector calibration."
+                )
+        regions = []
+        for group in groups or [None]:
+            root = f"{path.name}/regions/{group}" if group else path.name
+            reference, detector = (
+                nddata_hdf5(
+                    f"{root}/{stage}_readings", directory=str(path.parent)
+                )
+                for stage in ("reference", "detector")
             )
-            for stage in ("reference", "detector")
-        )
-        curve = cls(reference, detector)
+            regions.append(cls(reference, detector))
+        curve = cls.from_regions(regions) if groups else regions[0]
+        curve.detector_id = label
         if versioned:
             for expected in (curve.coverage, curve.power, curve.voltage):
                 node = nddata_hdf5(
@@ -260,15 +390,13 @@ class DetectorCalibration:
                         raise ValueError(
                             "Unsupported or inconsistent calibration metadata."
                         )
-                    curve.detector_id = node.get_prop("detector_id")
-                    if (
-                        not isinstance(curve.detector_id, str)
-                        or not curve.detector_id.strip()
-                        or "Valid" not in curve.reason
-                    ):
-                        raise ValueError(
-                            "Missing detector ID or valid coverage."
-                        )
-            with path.open("rb") as file:
-                curve.file_sha256 = file_digest(file, "sha256").hexdigest()
+                    curve.detector_id = node.get_prop("detector_id") or ""
+        if not isinstance(curve.detector_id, str):
+            raise ValueError("Invalid detector label.")
+        if not allow_pair and "Valid" not in curve.reason:
+            raise ValueError(
+                "No valid calibration frequencies. Review the paired data."
+            )
+        with path.open("rb") as file:
+            curve.file_sha256 = file_digest(file, "sha256").hexdigest()
         return curve
