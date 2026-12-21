@@ -92,6 +92,10 @@ class TestReflectionGUI(unittest.TestCase):
             if not self.gate.wait(3):
                 raise TimeoutError("Test did not release the meter")
 
+    def hold_cleanup(self, event):
+        if event == ("rf", False) and not self.gate.wait(5):
+            raise TimeoutError("Test did not release source cleanup")
+
     def test_explicit_range_power_and_connections_are_required(self):
         """Enter valid and invalid sweep settings to verify that acquisition
         starts only with explicit limits, power, and a configured
@@ -365,8 +369,9 @@ class TestReflectionGUI(unittest.TestCase):
             qt6w.QFileDialog,
             "getSaveFileName",
             return_value=(str(destination), ""),
-        ):
+        ) as save:
             dialog.save_button.click()
+        self.assertIs(save.call_args.args[0], dialog)
         self.assertEqual(dialog.reference_path, destination)
         for original in (raw, dialog.mean, dialog.scatter):
             loaded = nddata_hdf5(
@@ -511,10 +516,21 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertFalse(self.bench.events)
 
     def test_calibration_close_button_waits_for_active_read(self):
+        self.enter_settings()
         dialog = self.open_reference()
         self.bench.hook = self.pause_second_read
         dialog.start_button.click()
         self.wait_until(lambda: self.bench.events.count(("read", "TR2")) == 2)
+        with (
+            mock.patch.object(gui, "GDS_IP", "scope.invalid"),
+            mock.patch.object(gui, "GDS_PORT", 3002),
+        ):
+            self.window.update_controls()
+            self.assertFalse(self.window.settings_error)
+            self.window.on_recapture()
+            self.window.on_repeat()
+            self.assertIsNone(self.window.worker)
+            self.assertFalse(self.window.repeating)
         box = dialog.findChild(qt6w.QDialogButtonBox)
         box.button(qt6w.QDialogButtonBox.Close).click()
         self.assertTrue(dialog.isVisible())
@@ -646,7 +662,7 @@ class TestReflectionGUI(unittest.TestCase):
                 self.assertFalse(self.bench.events)
 
     def load_live_calibration(self):
-        from Instruments.mwreflect_curve import DetectorCalibration
+        from Instruments.mwreflect_calibration import CurveReview
 
         dialog = self.open_reference()
         scope = self.bench.scope_fixture()
@@ -664,9 +680,17 @@ class TestReflectionGUI(unittest.TestCase):
         dialog.start_button.click()
         self.wait_until(lambda: dialog.worker is None)
         path = path.with_name("calibration.h5")
-        DetectorCalibration(dialog.records["reference"][0], dialog.raw).save(
-            path, "HP-test"
-        )
+        review = CurveReview(dialog)
+        review.show()
+        review.identity.setText("HP-test")
+        with mock.patch.object(
+            qt6w.QFileDialog,
+            "getSaveFileName",
+            return_value=(str(path.with_suffix("")), ""),
+        ) as save:
+            review.save_button.click()
+        self.assertIs(save.call_args.args[0], review)
+        review.close()
         dialog.close()
         w = self.window
         self.enter_settings()
@@ -688,6 +712,59 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertTrue(w.draw_button.isEnabled())
         self.bench.events.clear()
         return scope, path
+
+    def test_calibrated_preview_keeps_power_and_voltage_aligned(self):
+        """Check multiple batches and a dip omitted from the reduced grid."""
+        self.enter_settings()
+        w = self.window
+        scope = self.bench.scope_fixture()
+        scope.channel = 1
+        self.enterContext(mock.patch.object(gui, "GDS_IP", "mock"))
+        self.enterContext(mock.patch.object(gui, "GDS_PORT", 3002))
+        self.enterContext(mock.patch.object(gui, "LIVE_PLOT_POINTS", 3))
+        w.measurement_combo.setCurrentIndex(1)
+        w.spinbox_points.setValue(7)
+        w.spinbox_settling.setValue(0)
+        params = self.bench.make_worker(
+            measurement="Scope", gds_ip="mock", gds_port=3002
+        ).settings
+        detector = nddata(np.zeros(1), "frequency")
+        detector.set_prop("acq_params", params)
+        detector.set_prop("scope_identification", scope.identification)
+        w.curve = mock.Mock(
+            raw=(None, detector), file_sha256="test", detector_id="HP-test"
+        )
+        w.scope_display.setCurrentIndex(1)
+        w.confirm_detector.click()
+        self.bench.powers = iter([-7, -1, -6, -5, -4, -3, -2] * 2)
+        power = [-5, -30, -6, -7, -8, -9, -10]
+        w.curve.power_dBm.side_effect = power + [-5] * 2 + [np.nan] + [-8] * 4
+        self.bench.hook = self.hold_cleanup
+        for sweep in range(2):
+            self.gate.clear()
+            w.draw_button.click()
+            self.wait_until(lambda: w.progress_bar.value() == 7)
+            line = w.trace_lines[-1]
+            np.testing.assert_allclose(line.get_xdata(), [5, 6, 7])
+            np.testing.assert_allclose(w.data.data, [-7, -5, -2])
+            np.testing.assert_allclose(
+                line.get_ydata(), [-5, -8, -8] if sweep else [-5, -7, -10]
+            )
+            if sweep:
+                self.assertEqual(line.get_linestyle(), "None")
+                self.assertIn("-30.000 dBm", w.minimum_text.get_text())
+            self.gate.set()
+            self.wait_until(lambda: w.worker is None)
+            self.assertEqual(len(line.get_ydata()), 7)
+            if not sweep:
+                np.testing.assert_allclose(line.get_ydata(), power)
+        self.assertEqual(line.get_linestyle(), "-")
+        self.assertTrue(np.isnan(line.get_ydata()[2]))
+        self.assertEqual(w.minimum_text.get_text(), "")
+        self.assertIn("1 outside calibration", w.status_text.text())
+        w.scope_display.setCurrentIndex(0)
+        np.testing.assert_allclose(line.get_ydata(), [7, 1, 6, 5, 4, 3, 2])
+        self.assertIn("1.000 mV", w.minimum_text.get_text())
 
     def test_live_calibration_history_gaps_and_export(self):
         _, path = self.load_live_calibration()
@@ -975,6 +1052,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.window.on_recapture()
         self.assertIs(self.window.worker, first_worker)
         self.assertFalse(self.window.textbox1.isEnabled())
+        self.assertFalse(self.window.step_unit.isEnabled())
         self.wait_until(lambda: self.window.progress_bar.value() == 1)
         np.testing.assert_array_equal(
             self.window.trace_lines[-1].get_ydata(), [-10]
@@ -996,6 +1074,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(self.window.data.get_prop("rf_status"), "off")
         self.assertTrue(self.window.draw_button.isEnabled())
         self.assertTrue(self.window.textbox1.isEnabled())
+        self.assertTrue(self.window.step_unit.isEnabled())
         self.assertFalse(self.window.stop_button.isEnabled())
         for button in [
             self.window.save_data_button,
@@ -1023,12 +1102,7 @@ class TestReflectionGUI(unittest.TestCase):
         self.window.spinbox_points.setValue(2010)
         self.window.spinbox_settling.setValue(0)
         self.bench.powers = iter(range(2010))
-
-        def hold_cleanup(event):
-            if event == ("rf", False) and not self.gate.wait(5):
-                raise TimeoutError("Test did not release source cleanup")
-
-        self.bench.hook = hold_cleanup
+        self.bench.hook = self.hold_cleanup
         self.window.draw_button.click()
         self.wait_until(lambda: self.window.progress_bar.value() == 2010)
         preview = self.window.trace_lines[-1].get_ydata()

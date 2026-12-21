@@ -124,7 +124,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         self.curve = None
         self.retained_curves = {}
         self.data = None
-        self.live_data = None
+        self.live_data = self.live_power = None
         self.traces = []
         self.repeating = False
         self.closing = False
@@ -375,7 +375,6 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.textbox2,
             self.textbox_power,
             self.spinbox_points,
-            self.spinbox_step,
             self.spinbox_settling,
             self.scope_box,
             self.calibration_button,
@@ -385,7 +384,8 @@ class ReflectionWindow(qt6w.QMainWindow):
             self.rf_path_combo,
         ]:
             w.setEnabled(not busy)
-        self.spinbox_step.setEnabled(valid_range and not busy)
+        for control in (self.spinbox_step, self.step_unit):
+            control.setEnabled(valid_range and not busy)
         # }}}
 
     def on_reset_screen(self):
@@ -408,14 +408,9 @@ class ReflectionWindow(qt6w.QMainWindow):
                 "Screen cleared; retained traces removed."
             )
 
-    def save_file(self, kind):
-        """Export the retained data or the plot to a user-selected path."""
-        if self.worker is not None or self.repeating or not self.traces:
-            return
-        title, file_filter, suffixes = {
-            "data": ("Save Data", "HDF5 (*.h5 *.hdf5)", [".h5", ".hdf5"]),
-            "plot": ("Save Plot", "PNG (*.png)", [".png"]),
-        }[kind]
+    def output_path(self, title, file_filter, suffixes):
+        """Confirm replacement after adding the requested file extension."""
+        parent = qt6w.QApplication.activeModalWidget() or self
         filename, _ = qt6w.QFileDialog.getSaveFileName(
             parent,
             title,
@@ -441,6 +436,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         return destination
 
     def save_file(self, kind):
+        """Export the retained data or the plot to a user-selected path."""
         if self.worker is not None or self.repeating or not self.traces:
             return
         title, file_filter, suffixes = {
@@ -578,6 +574,9 @@ class ReflectionWindow(qt6w.QMainWindow):
         """Start a worker for the current settings and wire up its signals."""
         if self.worker is not None or self.closing:
             return
+        if self.calibration is not None and self.calibration.isVisible():
+            self.repeating = False
+            return
         try:
             self.on_power_edit()
             if self.settings_error:
@@ -648,8 +647,10 @@ class ReflectionWindow(qt6w.QMainWindow):
     @qt6c.Slot(object, int)
     def on_progress(self, batch, count):
         """Add new points to the live preview and update the point count."""
-        # {{{ Accumulate batches in a fixed-size buffer. Draw at most 2000
-        #     points ending at the latest reading. The final trace is full.
+        # {{{ Slice calibrated power with the same indices as signed mV.
+        #     Keep it outside nddata properties until after slicing, since
+        #     pyspecdata copies all properties into each preview.
+        power = batch.get_prop("power_dBm")
         if self.live_data is None:
             from pyspecdata import nddata
 
@@ -660,11 +661,22 @@ class ReflectionWindow(qt6w.QMainWindow):
                 .set_units(batch.get_units())
                 .copy_props(batch)
             )
-        self.live_data["frequency", count - len(batch.data) : count] = batch
+            if power is not None:
+                self.live_data.unset_prop("power_dBm")
+                self.live_power = np.empty_like(self.live_data.data)
+        start = count - len(batch.data)
+        self.live_data["frequency", start:count] = batch
         stride = ceil(count / LIVE_PLOT_POINTS)
-        self.set_trace(
-            self.live_data["frequency", (count - 1) % stride : count : stride]
-        )
+        shown = slice((count - 1) % stride, count, stride)
+        preview = self.live_data["frequency", shown]
+        if power is not None:
+            self.live_power[start:count] = power
+            preview.set_prop("power_dBm", self.live_power[shown])
+            if stride > 1:
+                preview.set_prop(
+                    "invalid_points", np.isnan(self.live_power[:count]).sum()
+                )
+        self.set_trace(preview)
         # }}}
         self.progress_bar.setValue(count)
         if not self.worker.cancel.is_set():
@@ -718,7 +730,7 @@ class ReflectionWindow(qt6w.QMainWindow):
         #     Stop and close events can still cancel a scheduled restart.
         self.worker.deleteLater()
         self.worker = None
-        self.live_data = None
+        self.live_data = self.live_power = None
         self.elapsed_timer.stop()
         self.last_elapsed = (
             self.data.get_prop("elapsed_s")
@@ -770,7 +782,15 @@ class ReflectionWindow(qt6w.QMainWindow):
         # }}}
 
     def closeEvent(self, event):
-        """Defer closing while the worker releases the instruments."""
+        """Wait for the active sweep or calibration to release the source."""
+        if (
+            self.calibration is not None
+            and self.calibration.worker is not None
+        ):
+            self.closing = True
+            self.calibration.reject()
+            event.ignore()
+            return
         self.on_stop()
         if self.worker is not None:
             self.closing = True
@@ -782,13 +802,14 @@ class ReflectionWindow(qt6w.QMainWindow):
         """Redraw sweep history and mark the last complete trace's minimum."""
         rf_path = self.rf_path_combo.currentData()
         measurement = self.measurement_combo.currentData()
+        calibrated = self.calibrated
         traces = [
             data
             for data in self.traces
             if data.get_prop("acq_params")["rf_path"] == rf_path
             and data.get_prop("acq_params")["measurement"] == measurement
             and (
-                not self.calibrated
+                not calibrated
                 or (
                     self.curve is not None
                     and data.get_prop("acq_params").get("calibration_sha256")
@@ -797,7 +818,7 @@ class ReflectionWindow(qt6w.QMainWindow):
             )
         ]
         label = "Reflected power / dBm"
-        if measurement == "Scope" and not self.calibrated:
+        if measurement == "Scope" and not calibrated:
             label = "Detector voltage (polarity corrected) / mV"
         elif rf_path == "Direct":
             label = "Source power / dBm"
@@ -820,45 +841,57 @@ class ReflectionWindow(qt6w.QMainWindow):
                 self.data is not None
                 and self.data.get_prop("status") == "in_progress"
             )
+            latest = None
             for index, data in enumerate(traces):
                 line = self.trace_lines[index - len(traces)]
+                values = data.data
+                if calibrated:
+                    values = data.get_prop("power_dBm")
+                elif measurement == "Scope":
+                    values = (
+                        values
+                        * data.get_prop("acq_params")["detector_polarity"]
+                    )
+                status = data.get_prop("status")
+                if rf_path != "Direct" and status == "complete":
+                    latest = data, values
                 stride = (
                     ceil(len(data.data) / LIVE_PLOT_POINTS) if preview else 1
                 )
                 line.set_data(
                     data.getaxis("frequency")[::stride] / 1e9,
-                    data.data[::stride],
+                    values[::stride],
                 )
                 line.set_alpha(
                     1
                     if index == len(traces) - 1
                     else 0.5 * (index + 1) / len(traces)
                 )
-                line.set_linestyle(
-                    "--"
-                    if data.get_prop("status") in ["canceled", "error"]
-                    else "-"
-                )
-            self.axes.relim()
-            self.axes.autoscale_view(scalex=False)
-            # {{{ Partial traces remain visible, but only a complete sweep
-            #     provides the displayed minimum.
-            for data in reversed(traces):
-                if data.get_prop("status") != "complete":
-                    continue
-                index = data.data.argmin()
+                # A reduced grid may skip a gap in calibration coverage.
+                if calibrated and preview and data.get_prop("invalid_points"):
+                    line.set_linestyle("None")
+                else:
+                    line.set_linestyle(
+                        "--" if status in ["canceled", "error"] else "-"
+                    )
+            # {{{ Find the dip on the full grid, even during a new preview.
+            #     A gap in calibrated power could hide a lower reading.
+            if latest is not None and np.isfinite(latest[1]).all():
+                data, values = latest
+                index = values.argmin()
                 frequency = data.getaxis("frequency")[index] / 1e9
-                power = data.data[index]
-                self.minimum_marker.set_data([frequency], [power])
+                self.minimum_marker.set_data([frequency], [values[index]])
+                units = "dBm" if calibrated else data.get_units()
                 label = (
                     f"Latest complete minimum: {frequency:.9g} GHz, "
-                    f"{power:.3f} dBm"
+                    f"{values[index]:.3f} {units}"
                 )
                 if index in [0, len(data.data) - 1]:
                     label += " (endpoint; resonance unresolved)"
                 self.minimum_text.set_text(label)
-                break
             # }}}
+            self.axes.relim()
+            self.axes.autoscale_view(scalex=False)
         else:
             self.axes.set_yticks([])
             self.axes.set_ylim(0, 1, auto=True)
