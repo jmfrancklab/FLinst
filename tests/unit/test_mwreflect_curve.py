@@ -129,6 +129,30 @@ class TestDetectorCalibration(unittest.TestCase):
         with self.assertRaises(ValueError):
             DetectorCalibration(self.ref, self.det)
 
+    def test_recover_only_a_completed_prefix(self):
+        failed = self.det.C.set_prop("status", "error")
+        failed.set_prop("complete", False).set_prop("errors", "Timeout")
+        failed.data[-1] = np.nan
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "pairs.h5"
+            for i, detector in enumerate((self.det, failed, self.det), 1):
+                for node in (self.ref, detector):
+                    node.hdf5_write(
+                        f"{path.name}/regions/{i:02d}", directory=directory
+                    )
+                if i == 2:
+                    curve = DetectorCalibration.load(path)
+                    self.assertIn("error", curve.excluded_region)
+                    self.assertAlmostEqual(
+                        curve.power_dBm(7e9, -8), 10 * np.log10(32)
+                    )
+            with self.assertRaisesRegex(ValueError, "complete"):
+                DetectorCalibration.load(path)
+            for node in (self.ref, failed):
+                node.hdf5_write("failed.h5", directory=directory)
+            with self.assertRaisesRegex(ValueError, "No completed"):
+                DetectorCalibration.load(path.with_name("failed.h5"))
+
     def test_pool_same_scale_only_at_matching_reference(self):
         regions = []
         for idx in range(2):

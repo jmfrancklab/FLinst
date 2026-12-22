@@ -334,6 +334,7 @@ class DetectorCalibration:
                     "Select paired HP 423A data or a detector calibration."
                 )
         regions = []
+        excluded = ""
         for group in groups or [None]:
             root = f"{path.name}/regions/{group}" if group else path.name
             reference, detector = (
@@ -342,8 +343,21 @@ class DetectorCalibration:
                 )
                 for stage in ("reference", "detector")
             )
+            # {{{ Acquisition stops at the first interrupted region. Keep
+            #     its raw readings in the file, outside the usable curves.
+            status = detector.get_prop("status")
+            if not versioned and status in ("canceled", "error"):
+                if not regions:
+                    raise ValueError(
+                        "No completed detector region. Repeat acquisition."
+                    )
+                if group == groups[-1]:
+                    excluded = f"Region {group} excluded ({status})."
+                    break
+            # }}}
             regions.append(cls(reference, detector))
-        curve = cls.from_regions(regions) if groups else regions[0]
+        curve = cls.from_regions(regions) if len(regions) > 1 else regions[0]
+        curve.excluded_region = excluded
         curve.detector_id = label
         if versioned:
             for expected in (curve.coverage, curve.power, curve.voltage):

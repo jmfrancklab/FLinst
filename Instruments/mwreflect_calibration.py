@@ -632,6 +632,8 @@ class CurveReview(qt6w.QDialog):
                 f"{levels[0]:g} to {levels[-1]:g} dBm · {scale:g} V/div",
                 region,
             )
+        if curve.excluded_region:
+            self.region.addItem(curve.excluded_region, curve.excluded_region)
         self.frequency.setValue(1)
         self.identity.setText(curve.detector_id)
         self.draw()

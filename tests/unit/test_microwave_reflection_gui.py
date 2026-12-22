@@ -831,6 +831,7 @@ class TestReflectionGUI(unittest.TestCase):
 
     def test_clip_retries_only_current_region_and_stop_keeps_curves(self):
         from Instruments.mwreflect_calibration import CurveReview
+        from Instruments.mwreflect_curve import DetectorCalibration
 
         dialog, scope = self.open_detector_regions()
         # {{{ Clip the second region, then stop during the third.
@@ -868,6 +869,34 @@ class TestReflectionGUI(unittest.TestCase):
         self.assertEqual(len(review.valid_curves), 2)
         self.assertTrue(review.save_button.isEnabled())
         review.close()
+        # }}}
+        # {{{ Reopen the interrupted run without any in-memory curves.
+        pairs = pathlib.Path(self.directory.name) / "interrupted.h5"
+        saved = pairs.with_name("completed.h5")
+        with mock.patch.object(self.window, "output_path", return_value=pairs):
+            dialog.save_button.click()
+        original = pairs.read_bytes()
+        dialog.regions.clear()
+        dialog.region.clear()
+        review = CurveReview(dialog)
+        with mock.patch.object(
+            qt6w.QFileDialog, "getOpenFileName", return_value=(str(pairs), "")
+        ):
+            review.load()
+        qt6w.QMessageBox.warning.assert_not_called()
+        self.assertEqual(len(review.valid_curves), 2)
+        self.assertIn("canceled", review.region.itemText(2))
+        with mock.patch.object(self.window, "output_path", return_value=saved):
+            review.save_button.click()
+        review.close()
+        for path in (pairs, saved):
+            curve = DetectorCalibration.load(path)
+            self.assertEqual(len(curve.regions), 2)
+            np.testing.assert_array_equal(
+                curve.regions[-1].power.getaxis("source_power"), [-20, -15]
+            )
+            self.assertTrue(np.isnan(curve.by_scale[0.01].power_dBm(5e9, -35)))
+        self.assertEqual(pairs.read_bytes(), original)
         # }}}
 
     def test_reference_invalid_settings_open_no_measurement_connection(self):

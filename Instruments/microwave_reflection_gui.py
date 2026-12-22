@@ -579,6 +579,8 @@ class ReflectionWindow(qt6w.QMainWindow):
                 f"{sum(covered)}/{len(covered)} valid frequencies. "
                 f"{bounds[:, 0].min():g}–{bounds[:, 1].max():g} mV."
             )
+        if curve.excluded_region:
+            summary += f" · {curve.excluded_region}"
         self.coverage_text.setText(
             f"{Path(filename).name} · CH{params['channel']} · 5–9 GHz\n"
             + summary
