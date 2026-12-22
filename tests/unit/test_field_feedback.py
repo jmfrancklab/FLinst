@@ -9,15 +9,13 @@ from types import SimpleNamespace
 
 # Load field_feedback without importing the Instruments package, whose
 # __init__ imports optional hardware drivers that are not available in CI.
-module_path = (
-    pathlib.Path(__file__).resolve().parents[1]
-    / "Instruments"
-    / "field_feedback.py"
-)
 spec = importlib.util.spec_from_file_location(
     "field_feedback_under_test",
-    module_path,
+    pathlib.Path(__file__).resolve().parents[2]
+    / "Instruments"
+    / "field_feedback.py",
 )
+# SINGLE_USE_EXCEPTION Used by tests after loading the module.
 field_feedback = importlib.util.module_from_spec(spec)
 pyspecdata_module = types.ModuleType("pyspecdata")
 pyspecdata_module.strm = lambda *args: " ".join(map(str, args))
@@ -48,7 +46,7 @@ class FakeGenesys:
         self.output = True
         self.V_limit = 25.0
         self.I_meas = measured_current_A
-        self.current_settings_A = []
+        self.current_settings_A = [measured_current_A]
 
     @property
     def I_limit(self):
@@ -114,6 +112,7 @@ def feedback_config(**overrides):
         "magnet_settle_long": 0.0,
         "magnet_settle_medium": 0.0,
         "magnet_settle_short": 0.0,
+        "magnet_current_step_size_A": 0.1,
         "tolerance_Hz": 10000.0,
         "z0_midpoint_setting_G": 1.0,
         "z0_field_v_voltage_G_V": 1.0,
@@ -194,4 +193,6 @@ def test_invalid_z0_maximum_is_rejected(maximum_voltage_V):
             FakeGenesys(),
             FakeShims(),
         )
+
+
 # }}}

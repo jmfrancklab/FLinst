@@ -1,9 +1,10 @@
-project('FLinst', ['c', 'cpp'], version: '0.1.0')
+project('FLinst', version: '0.1.0')
 
 py = import('python').find_installation()
 fs = import('fs')
 message('Enable SpinCore_pp set to: ' + get_option('enable_spincore_pp').to_string())
 if get_option('enable_spincore_pp')
+  add_languages('c', 'cpp', native: false)
   message('SpinCore_pp build enabled!')
   subdir('SpinCore_pp')
 endif
@@ -78,6 +79,7 @@ py.install_sources(files([
     'Instruments/serial_instrument.py',
     'Instruments/HP8672A.py',
     'Instruments/gds.py',
+    'Instruments/gds3504_eth.py',
     'Instruments/logobj.py',
     'Instruments/nmr_signal_gui.py',
     'Instruments/__init__.py',
@@ -92,6 +94,12 @@ py.install_sources(files([
     'Instruments/gpib_legacy.py',
     'Instruments/instrument_control.py',
     'Instruments/microwave_tuning_gui.py',
+    'Instruments/microwave_reflection_gui.py',
+    'Instruments/microwave_reflection_worker.py',
+    'Instruments/mwreflect_calibration.py',
+    'Instruments/mwreflect_curve.py',
+    'Instruments/mwreflect_connection.py',
+    'Instruments/minicircuits_ssg.py',
     'Instruments/just_quit.py',
     'Instruments/hall_probe.py',
     'Instruments/field_feedback.py',

@@ -54,8 +54,7 @@ def socket_log_server(port_queue):
                         this_logobj.reset()
                     elif cmd == b"GET_SHIM":
                         conn.sendall(
-                            pickle.dumps({"Z0": (0.0, 0.0)})
-                            + b"ENDTCPIPBLOCK"
+                            pickle.dumps({"Z0": (0.0, 0.0)}) + b"ENDTCPIPBLOCK"
                         )
                     elif cmd.startswith(b"SET_POWER "):
                         continue
@@ -82,6 +81,12 @@ class TestLogobjSerialization(unittest.TestCase):
         result.add(time=7.0, Rx=8.0, power=9.0, cmd="set freq")
         return result
 
+    def assert_log_records_equal(self, actual, expected):
+        """Compare each field so missing readings compare equal as NaNs."""
+        self.assertEqual(actual.dtype, expected.dtype)
+        for field in expected.dtype.names:
+            np.testing.assert_array_equal(actual[field], expected[field])
+
     def test_hdf_helper_roundtrip_restores_logobj_from_hdf_group(self):
         """Round-trip through the helper and restore directly from
         the HDF group."""
@@ -102,7 +107,7 @@ class TestLogobjSerialization(unittest.TestCase):
                 self.assertIn("dictvalues", log_group.attrs)
                 recovered.__setstate__(log_group)
         self.assertEqual(recovered.log_dict, original.log_dict)
-        np.testing.assert_array_equal(recovered.total_log, original.total_log)
+        self.assert_log_records_equal(recovered.total_log, original.total_log)
 
     def test_nddata_property_hdf5_roundtrip_restores_logobj_state(self):
         """Round-trip log state stored as an nddata property through HDF5."""
@@ -125,7 +130,7 @@ class TestLogobjSerialization(unittest.TestCase):
         self.assertEqual(
             recovered_dataset.get_prop("log").log_dict, original.log_dict
         )
-        np.testing.assert_array_equal(
+        self.assert_log_records_equal(
             recovered_dataset.get_prop("log").total_log, original.total_log
         )
 
@@ -153,7 +158,7 @@ class TestLogobjSerialization(unittest.TestCase):
             with h5py.File(tmpfile.name, "r") as h5file:
                 recovered.__setstate__(h5file["log"])
         self.assertEqual(recovered.log_dict, original.log_dict)
-        np.testing.assert_array_equal(recovered.total_log, original.total_log)
+        self.assert_log_records_equal(recovered.total_log, original.total_log)
 
     def test_power_control_stop_log_unwraps_pickled_state_dict(self):
         """Socket log transfer should rebuild the pickled logobj correctly."""

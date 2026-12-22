@@ -1,66 +1,9 @@
-import importlib.util
 import os
-import pathlib
-import sys
-import types
 import unittest
 
 import numpy as np
 
-# Create a minimal Instruments package so we can load only the needed modules.
-instruments_pkg = types.ModuleType("Instruments")
-instruments_pkg.__path__ = []
-sys.modules["Instruments"] = instruments_pkg
-
-# Load channel_property from disk for HP6623A dependency.
-channel_property_path = (
-    pathlib.Path(__file__).resolve().parents[1]
-    / "Instruments"
-    / "channel_property.py"
-)
-channel_property_spec = importlib.util.spec_from_file_location(
-    "Instruments.channel_property", channel_property_path
-)
-channel_property_module = importlib.util.module_from_spec(
-    channel_property_spec
-)
-channel_property_spec.loader.exec_module(channel_property_module)
-sys.modules["Instruments.channel_property"] = channel_property_module
-
-# Load gpib_eth from disk so we can use the real Prologix connection code.
-gpib_eth_path = (
-    pathlib.Path(__file__).resolve().parents[1] / "Instruments" / "gpib_eth.py"
-)
-gpib_eth_spec = importlib.util.spec_from_file_location(
-    "Instruments.gpib_eth", gpib_eth_path
-)
-gpib_eth_module = importlib.util.module_from_spec(gpib_eth_spec)
-gpib_eth_spec.loader.exec_module(gpib_eth_module)
-sys.modules["Instruments.gpib_eth"] = gpib_eth_module
-
-# Load log_inst so HP6623A can access its logger dependency.
-log_inst_path = (
-    pathlib.Path(__file__).resolve().parents[1] / "Instruments" / "log_inst.py"
-)
-log_inst_spec = importlib.util.spec_from_file_location(
-    "Instruments.log_inst", log_inst_path
-)
-log_inst_module = importlib.util.module_from_spec(log_inst_spec)
-log_inst_spec.loader.exec_module(log_inst_module)
-sys.modules["Instruments.log_inst"] = log_inst_module
-
-# Load HP6623A using the package context above to keep imports localized.
-hp6623a_path = (
-    pathlib.Path(__file__).resolve().parents[1] / "Instruments" / "HP6623A.py"
-)
-hp6623a_spec = importlib.util.spec_from_file_location(
-    "Instruments.HP6623A", hp6623a_path
-)
-hp6623a_module = importlib.util.module_from_spec(hp6623a_spec)
-hp6623a_spec.loader.exec_module(hp6623a_module)
-
-HP6623A = hp6623a_module.HP6623A
-prologix_connection = gpib_eth_module.prologix_connection
+from Instruments import HP6623A, prologix_connection
 
 
 class TestHP6623AChannelProperty(unittest.TestCase):

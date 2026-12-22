@@ -17,6 +17,13 @@ dependencies = [
     "h5py",
     "pyserial>=3.0",
     "PyYAML",
+    "hidapi>=0.14",
+    "PySide6>=6.5",
+    "matplotlib>=3.7",
+    "pyspecdata>=0.9.45.14",
+    # Instruments.__init__ also exports the existing VXI-11 driver.
+    "python-vxi11",
+    "standard-xdrlib; python_version >= '3.13'",
 ]
 
 [tool.setuptools.package-data]
@@ -26,6 +33,10 @@ SpinCore_pp = ["config_params.yaml"]
 # the power_control_server and quit_power_control were artefacts -- at
 # some point we moved to the sub-command structure
 FLInst = "Instruments.cmd:cmd"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+pythonpath = ["."]
 
 [tool.black]
 line-length = 79
